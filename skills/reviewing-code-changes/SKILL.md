@@ -3,7 +3,7 @@ name: reviewing-code-changes
 description: "Reviews a code change (diff, patch, commit range, branch or pull request) and decides whether it can merge. Use when the user asks for a code review, asks whether a pull request or change can be approved or merged, or wants their own change checked before opening a pull request."
 license: Apache-2.0
 metadata:
-  version: "0.1.1"
+  version: "0.1.2"
   status: experimental
   category: code-quality-review
 ---

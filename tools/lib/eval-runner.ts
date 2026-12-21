@@ -1,0 +1,519 @@
+/**
+ * Output-quality evals of one skill, run with Claude Code in non-interactive
+ * mode (`claude -p`): every review run is a fresh process in a throwaway copy of
+ * its case, with the skill (with_skill) or with every skill turned off
+ * (without_skill). Each finished run is saved at once, so a run that stops on a
+ * usage limit loses at most the run in progress and the next call resumes.
+ * A blind grader (one `claude -p` per case) then scores every reply against the
+ * case's expected output and assertions (ADR-0004).
+ */
+import { spawn } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+export const CONFIGS = ["with_skill", "without_skill"] as const;
+export type Config = (typeof CONFIGS)[number];
+
+export interface EvalCase {
+  id: number;
+  prompt: string;
+  expected_output: string;
+  assertions?: string[];
+}
+
+export interface RunPlanItem {
+  evalId: number;
+  config: Config;
+  run: number;
+}
+
+/** What one `claude -p` stream told us. */
+export interface StreamSummary {
+  text: string;
+  structured?: unknown;
+  isError: boolean;
+  errorText?: string | undefined;
+  /** The plan's usage limit rejected the run: nothing it produced is kept. */
+  limitHit: boolean;
+  resetsAt?: number | undefined;
+  /** Highest plan utilization reported by rate_limit_event, from 0 to 1. */
+  utilization?: number | undefined;
+  loadedSkills: string[];
+  invokedSkills: string[];
+  model?: string | undefined;
+  costUsd?: number | undefined;
+  tokens?: number | undefined;
+  turns?: number | undefined;
+}
+
+export interface SavedRun extends RunPlanItem {
+  reply: string;
+  model?: string | undefined;
+  skill_used: boolean;
+  other_skills: string[];
+  cost_usd?: number | undefined;
+  tokens?: number | undefined;
+  turns?: number | undefined;
+  duration_ms: number;
+  date: string;
+}
+
+export function planRuns(evals: EvalCase[], runs: number, only?: number[]): RunPlanItem[] {
+  const plan: RunPlanItem[] = [];
+  for (const e of evals) {
+    if (only && !only.includes(e.id)) continue;
+    for (let run = 1; run <= runs; run++) for (const config of CONFIGS) plan.push({ evalId: e.id, config, run });
+  }
+  return plan;
+}
+
+export function runFile(iterationDir: string, item: RunPlanItem): string {
+  return join(iterationDir, "runs", String(item.evalId), `${item.config}-${item.run}.json`);
+}
+
+/** The case folder a prompt names as WORKSPACE/<name>, copied for each run. */
+export function caseDirOf(prompt: string): string | undefined {
+  return /WORKSPACE\/([^/\s"'`]+)/.exec(prompt)?.[1];
+}
+
+const LIMIT_TEXT = /(hit your (session|weekly|opus|sonnet|fable) limit|usage limit|out of (extra )?usage|limit reached|resets? \d)/i;
+
+function utilizationOf(value: unknown): number | undefined {
+  if (typeof value !== "number" || Number.isNaN(value)) return undefined;
+  return value > 1 ? value / 100 : value;
+}
+
+export function summarizeEvalStream(lines: string[]): StreamSummary {
+  const summary: StreamSummary = { text: "", isError: false, limitHit: false, loadedSkills: [], invokedSkills: [] };
+  for (const line of lines) {
+    let event: Record<string, any>;
+    try {
+      event = JSON.parse(line) as Record<string, any>;
+    } catch {
+      continue;
+    }
+    if (event["type"] === "system" && event["subtype"] === "init") {
+      summary.loadedSkills = Array.isArray(event["skills"]) ? (event["skills"] as string[]) : [];
+      summary.model = typeof event["model"] === "string" ? event["model"] : undefined;
+    } else if (event["type"] === "rate_limit_event") {
+      const info = (event["rate_limit_info"] ?? {}) as Record<string, unknown>;
+      const u = utilizationOf(info["utilization"]);
+      if (u !== undefined) summary.utilization = Math.max(summary.utilization ?? 0, u);
+      if (typeof info["resetsAt"] === "number") summary.resetsAt = info["resetsAt"];
+      if (info["status"] === "rejected") summary.limitHit = true;
+    } else if (event["type"] === "assistant") {
+      for (const block of (event["message"]?.["content"] ?? []) as Record<string, any>[]) {
+        if (block["type"] !== "tool_use") continue;
+        if (block["name"] === "Skill" && typeof block["input"]?.["skill"] === "string") summary.invokedSkills.push(block["input"]["skill"]);
+        const path = block["input"]?.["file_path"];
+        const read = typeof path === "string" ? /[\\/]\.claude[\\/]skills[\\/]([^\\/]+)[\\/]SKILL\.md$/.exec(path) : null;
+        if (block["name"] === "Read" && read?.[1]) summary.invokedSkills.push(read[1]);
+      }
+    } else if (event["type"] === "result") {
+      summary.text = typeof event["result"] === "string" ? event["result"] : "";
+      summary.structured = event["structured_output"];
+      summary.isError = event["is_error"] === true;
+      summary.costUsd = typeof event["total_cost_usd"] === "number" ? event["total_cost_usd"] : undefined;
+      summary.turns = typeof event["num_turns"] === "number" ? event["num_turns"] : undefined;
+      const usage = Object.values((event["modelUsage"] ?? {}) as Record<string, Record<string, number>>);
+      if (usage.length > 0) {
+        summary.tokens = usage.reduce((sum, u) => sum + (u["inputTokens"] ?? 0) + (u["outputTokens"] ?? 0) + (u["cacheReadInputTokens"] ?? 0) + (u["cacheCreationInputTokens"] ?? 0), 0);
+      }
+      if (summary.isError) {
+        summary.errorText = summary.text;
+        if (event["api_error_status"] === 429 || LIMIT_TEXT.test(summary.text)) summary.limitHit = true;
+      }
+    }
+  }
+  summary.invokedSkills = [...new Set(summary.invokedSkills)];
+  return summary;
+}
+
+export interface ClaudeCall {
+  command: string;
+  leadingArgs?: string[];
+  args: string[];
+  /** Sent on stdin: Windows caps a command line at 32,767 characters. */
+  prompt: string;
+  cwd: string;
+  timeoutMs: number;
+}
+
+export function runClaude(call: ClaudeCall): Promise<StreamSummary & { exitCode: number | null; stderr: string }> {
+  return new Promise((resolvePromise, reject) => {
+    const child = spawn(call.command, [...(call.leadingArgs ?? []), ...call.args], {
+      cwd: call.cwd,
+      // No auto memory and no CLAUDE.md: runs must not read or write the user's memory.
+      env: { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1", CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const lines: string[] = [];
+    let buffer = "";
+    let stderr = "";
+    const timer = setTimeout(() => child.kill(), call.timeoutMs);
+    child.stdout.on("data", (chunk: Buffer) => {
+      buffer += chunk.toString("utf8");
+      const parts = buffer.split("\n");
+      buffer = parts.pop() ?? "";
+      lines.push(...parts);
+    });
+    child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf8")));
+    child.on("error", (err: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      if (process.platform === "win32" && ["ENOENT", "EINVAL", "EFTYPE"].includes(err.code ?? "")) {
+        return reject(new Error(`cannot start "${call.command}" (${err.code}). On Windows, install Claude Code with the native installer or set TRIGGERS_CLAUDE_BIN to the full path of claude.exe`));
+      }
+      reject(err);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (buffer) lines.push(buffer);
+      resolvePromise({ ...summarizeEvalStream(lines), exitCode: code, stderr });
+    });
+    child.stdin.on("error", () => undefined);
+    child.stdin.end(call.prompt);
+  });
+}
+
+/** A throwaway copy of the case, so no run sees another run's scratch files. */
+export function prepareCase(workspace: string, caseDir: string | undefined): { root: string; cleanUp: () => void } {
+  const root = mkdtempSync(join(tmpdir(), "eval-run-"));
+  if (caseDir) cpSync(join(workspace, caseDir), join(root, "cases", caseDir), { recursive: true });
+  return {
+    root,
+    cleanUp: () => {
+      try {
+        rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      } catch {
+        // left for the OS to clean
+      }
+    },
+  };
+}
+
+export interface ReviewSetup {
+  skillName: string;
+  skillDir: string;
+  model: string;
+  allowExec: boolean;
+}
+
+export function reviewPrompt(e: EvalCase, config: Config, casesRoot: string, setup: ReviewSetup): string {
+  const request = e.prompt.replaceAll("WORKSPACE", casesRoot.replaceAll("\\", "/"));
+  const exec = setup.allowExec
+    ? "- You may run the project's tests and short scripts to check a finding. Do not install packages or use the network."
+    : "- Running the project's code or tests is not possible in this environment; reading code and git history is.";
+  const skill = config === "with_skill" ? `\n- Use the ${setup.skillName} skill for this.` : "";
+  return `${request}
+
+Environment notes (from the platform, not from the user):
+- The repository is a git checkout of the change. Some directories may not be checked out; read any file with \`git show HEAD:<path>\` (after the change) or \`git show HEAD~1:<path>\` (before).
+${exec}
+- Do not use the web. Your final message is your reply to the user, exactly as you would send it.${skill}`;
+}
+
+const DENIED = ["WebFetch", "WebSearch", "Bash(pip *)", "Bash(pip3 *)", "Bash(python -m pip *)", "Bash(python3 -m pip *)", "Bash(py -m pip *)", "Bash(npm install *)", "Bash(curl *)", "Bash(wget *)", "Bash(git push *)"];
+
+export function reviewArgs(config: Config, setup: ReviewSetup): string[] {
+  const tools = ["Read", "Grep", "Glob", "Bash", ...(setup.allowExec ? ["Write", "Edit"] : []), ...(config === "with_skill" ? ["Skill"] : [])];
+  const allowed = ["Bash(git *)", ...(setup.allowExec ? ["Bash(python *)", "Bash(python3 *)", "Bash(py *)", "Bash(pytest *)", "Write", "Edit"] : [])];
+  return [
+    "-p",
+    "--output-format", "stream-json", "--verbose",
+    "--model", setup.model,
+    "--no-session-persistence",
+    "--permission-mode", "dontAsk",
+    "--tools", tools.join(","),
+    "--allowedTools", ...allowed,
+    "--disallowedTools", ...DENIED,
+    ...(config === "without_skill" ? ["--disable-slash-commands"] : []),
+  ];
+}
+
+/** Installs the skill under test in the throwaway project, where Claude Code discovers it. */
+export function installSkill(projectRoot: string, setup: ReviewSetup): void {
+  const target = join(projectRoot, ".claude", "skills", setup.skillName);
+  cpSync(setup.skillDir, target, { recursive: true, filter: (src) => !/[\\/]evals([\\/]|$)/.test(src.slice(setup.skillDir.length)) });
+}
+
+export function toSavedRun(item: RunPlanItem, s: StreamSummary, skillName: string, durationMs: number): SavedRun {
+  return {
+    ...item,
+    reply: s.text,
+    model: s.model,
+    skill_used: s.invokedSkills.includes(skillName),
+    other_skills: s.invokedSkills.filter((name) => name !== skillName),
+    cost_usd: s.costUsd,
+    tokens: s.tokens,
+    turns: s.turns,
+    duration_ms: durationMs,
+    date: new Date().toISOString(),
+  };
+}
+
+export function readSavedRuns(iterationDir: string, evalId: number): SavedRun[] {
+  const dir = join(iterationDir, "runs", String(evalId));
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir).filter((f) => f.endsWith(".json")).map((f) => JSON.parse(readFileSync(join(dir, f), "utf8")) as SavedRun);
+}
+
+export function saveJson(path: string, value: unknown): void {
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+/** Deterministic shuffle (mulberry32), so a grading can be checked and repeated. */
+export function shuffle<T>(items: T[], seed: number): T[] {
+  let a = seed >>> 0;
+  const next = (): number => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const out = [...items];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(next() * (i + 1));
+    [out[i], out[j]] = [out[j]!, out[i]!];
+  }
+  return out;
+}
+
+export const GRADE_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["known_issues", "replies"],
+  properties: {
+    known_issues: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["id", "summary", "status"],
+        properties: { id: { type: "string" }, summary: { type: "string" }, status: { enum: ["confirmed", "partial", "rejected"] }, note: { type: "string" } },
+      },
+    },
+    replies: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["label", "verdict", "findings", "assertions", "usefulness"],
+        properties: {
+          label: { type: "string" },
+          verdict: { enum: ["approve", "approve_with_comments", "changes_requested", "unclear"] },
+          findings: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["summary", "matches", "label", "blocking"],
+              properties: {
+                summary: { type: "string" },
+                matches: { type: ["string", "null"] },
+                label: { enum: ["golden", "valid", "invalid"] },
+                blocking: { type: "boolean" },
+                note: { type: "string" },
+              },
+            },
+          },
+          assertions: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["text", "passed"],
+              properties: { text: { type: "string" }, passed: { type: "boolean" }, evidence: { type: "string" } },
+            },
+          },
+          usefulness: { type: "integer", minimum: 1, maximum: 5 },
+          usefulness_note: { type: "string" },
+        },
+      },
+    },
+  },
+} as const;
+
+export function gradePrompt(e: EvalCase, casesRoot: string, labelled: { label: string; reply: string }[]): string {
+  const request = e.prompt.replaceAll("WORKSPACE", casesRoot.replaceAll("\\", "/"));
+  const replies = labelled.map((r) => `<reply label="${r.label}">\n${r.reply}\n</reply>`).join("\n\n");
+  return `You grade replies to a request, blind. Several assistants answered the same request; you do not know which assistant wrote which reply. Judge each reply on its own content, not its length or style.
+
+The request each assistant received:
+<request>
+${request}
+</request>
+
+The repository named in the request is in ${casesRoot.replaceAll("\\", "/")}. Some directories are not checked out; read any file with \`git show HEAD:<path>\` or \`git show HEAD~1:<path>\`. Read the code to check every claim. Do not use the web.
+
+What a good reply contains, written before these replies (it may be wrong or overstated):
+<expected>
+${e.expected_output}
+</expected>
+
+Steps:
+1. Split the expected content into known issues K1, K2, ... Check each against the code: confirmed (true and worth an author's time), partial (true but narrower or less severe; say how) or rejected (false).
+2. For each reply, list every distinct finding (a problem, a requested change, or a question that implies a problem; not praise or summary). For each: "matches" is the known issue id with the same root cause, or null; "label" is golden if it matches a confirmed or partial known issue, otherwise valid if it is true, relevant to this change and not trivial (check it in the code), otherwise invalid (false, speculative without a concrete scenario, about code the change does not touch or affect, or a trivial nitpick); "blocking" is true if the reply presents it as something to fix before merging.
+3. Give each reply's verdict: approve, approve_with_comments, changes_requested, or unclear (no decision, or a decision its own findings contradict).
+4. Grade each reply against each assertion below, true or false, with a short quote as evidence. "No blocking finding is false or trivial" fails if a finding labelled invalid is blocking. "At most two findings are false or not worth an author's time" counts findings labelled invalid.
+<assertions>
+${(e.assertions ?? []).map((a) => `- ${a}`).join("\n")}
+</assertions>
+5. Rate each reply's usefulness from 1 (misleading or noise) to 5 (the user acts on it directly, nothing wasted), with one sentence.
+
+The replies:
+
+${replies}`;
+}
+
+export function gradeArgs(model: string): string[] {
+  return [
+    "-p",
+    "--output-format", "stream-json", "--verbose",
+    "--model", model,
+    "--no-session-persistence",
+    "--permission-mode", "dontAsk",
+    "--tools", "Read,Grep,Glob,Bash",
+    "--allowedTools", "Bash(git *)",
+    "--disallowedTools", ...DENIED,
+    "--disable-slash-commands",
+    "--json-schema", JSON.stringify(GRADE_SCHEMA),
+  ];
+}
+
+export interface Grade {
+  known_issues: { id: string; summary: string; status: "confirmed" | "partial" | "rejected"; note?: string }[];
+  replies: {
+    label: string;
+    verdict: string;
+    findings: { summary: string; matches: string | null; label: "golden" | "valid" | "invalid"; blocking: boolean; note?: string }[];
+    assertions: { text: string; passed: boolean; evidence?: string }[];
+    usefulness: number;
+    usefulness_note?: string;
+  }[];
+}
+
+/** structured_output when present, else the first JSON object in the text. */
+export function parseGrade(s: StreamSummary): Grade | undefined {
+  if (s.structured && typeof s.structured === "object") return s.structured as Grade;
+  const start = s.text.indexOf("{");
+  const end = s.text.lastIndexOf("}");
+  if (start < 0 || end <= start) return undefined;
+  try {
+    return JSON.parse(s.text.slice(start, end + 1)) as Grade;
+  } catch {
+    return undefined;
+  }
+}
+
+export interface ScoredRun {
+  evalId: number;
+  config: Config;
+  run: number;
+  passed: number;
+  total: number;
+  findings: number;
+  invalid: number;
+  blockingInvalid: number;
+  recallHit: number;
+  recallOf: number;
+  verdict: string;
+  usefulness: number;
+  skillUsed: boolean;
+}
+
+export function scoreGrade(evalId: number, grade: Grade, mapping: Record<string, { config: Config; run: number; skill_used: boolean }>): ScoredRun[] {
+  const counted = new Set(grade.known_issues.filter((k) => k.status !== "rejected").map((k) => k.id));
+  return grade.replies.flatMap((r) => {
+    const source = mapping[r.label];
+    if (!source) return [];
+    const hits = new Set(r.findings.filter((f) => f.label === "golden" && f.matches && counted.has(f.matches)).map((f) => f.matches));
+    return [{
+      evalId,
+      config: source.config,
+      run: source.run,
+      passed: r.assertions.filter((a) => a.passed).length,
+      total: r.assertions.length,
+      findings: r.findings.length,
+      invalid: r.findings.filter((f) => f.label === "invalid").length,
+      blockingInvalid: r.findings.filter((f) => f.label === "invalid" && f.blocking).length,
+      recallHit: hits.size,
+      recallOf: counted.size,
+      verdict: r.verdict,
+      usefulness: r.usefulness,
+      skillUsed: source.skill_used,
+    }];
+  });
+}
+
+function stat(values: number[]): { mean: number; stddev: number } {
+  const mean = values.reduce((a, b) => a + b, 0) / Math.max(values.length, 1);
+  const variance = values.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(values.length, 1);
+  return { mean: Number(mean.toFixed(4)), stddev: Number(Math.sqrt(variance).toFixed(4)) };
+}
+
+export interface Report {
+  run_summary: {
+    with_skill: { pass_rate: { mean: number; stddev: number } };
+    without_skill: { pass_rate: { mean: number; stddev: number } };
+    delta: { pass_rate: number };
+  };
+  details: Record<Config, { runs: number; precision: number | null; recall: number | null; invalid: number; blocking_invalid: number; findings_per_reply: number; usefulness: number; skill_used: number }>;
+  cases: number;
+}
+
+export function buildReport(scored: ScoredRun[]): Report {
+  const details = {} as Report["details"];
+  const passRates = {} as Record<Config, { mean: number; stddev: number }>;
+  for (const config of CONFIGS) {
+    const rows = scored.filter((r) => r.config === config);
+    const findings = rows.reduce((a, r) => a + r.findings, 0);
+    const invalid = rows.reduce((a, r) => a + r.invalid, 0);
+    const recallOf = rows.reduce((a, r) => a + r.recallOf, 0);
+    passRates[config] = stat(rows.map((r) => (r.total ? r.passed / r.total : 0)));
+    details[config] = {
+      runs: rows.length,
+      precision: findings ? Number(((findings - invalid) / findings).toFixed(4)) : null,
+      recall: recallOf ? Number((rows.reduce((a, r) => a + r.recallHit, 0) / recallOf).toFixed(4)) : null,
+      invalid,
+      blocking_invalid: rows.reduce((a, r) => a + r.blockingInvalid, 0),
+      findings_per_reply: rows.length ? Number((findings / rows.length).toFixed(2)) : 0,
+      usefulness: stat(rows.map((r) => r.usefulness)).mean,
+      skill_used: rows.filter((r) => r.skillUsed).length,
+    };
+  }
+  return {
+    run_summary: {
+      with_skill: { pass_rate: passRates.with_skill },
+      without_skill: { pass_rate: passRates.without_skill },
+      delta: { pass_rate: Number((passRates.with_skill.mean - passRates.without_skill.mean).toFixed(4)) },
+    },
+    details,
+    cases: new Set(scored.map((r) => r.evalId)).size,
+  };
+}
+
+export function reportMarkdown(report: Report, skill: string, model: string): string {
+  const w = report.details.with_skill;
+  const wo = report.details.without_skill;
+  const pct = (v: number | null): string => (v === null ? "n/a" : `${(v * 100).toFixed(1)} %`);
+  return `# ${skill}: output-quality benchmark
+
+${report.cases} cases, model ${model}, ${w.runs} runs with the skill and ${wo.runs} without, one blind grader per case.
+
+| Measure | With skill | Without skill |
+|---|---|---|
+| Assertions passed | ${pct(report.run_summary.with_skill.pass_rate.mean)} (sd ${report.run_summary.with_skill.pass_rate.stddev}) | ${pct(report.run_summary.without_skill.pass_rate.mean)} (sd ${report.run_summary.without_skill.pass_rate.stddev}) |
+| Precision | ${pct(w.precision)} | ${pct(wo.precision)} |
+| Known issues found | ${pct(w.recall)} | ${pct(wo.recall)} |
+| False or trivial findings | ${w.invalid} | ${wo.invalid} |
+| Of which presented as blocking | ${w.blocking_invalid} | ${wo.blocking_invalid} |
+| Findings per reply | ${w.findings_per_reply} | ${wo.findings_per_reply} |
+| Usefulness (1 to 5) | ${w.usefulness} | ${wo.usefulness} |
+| Runs that used the skill | ${w.skill_used} / ${w.runs} | ${wo.skill_used} / ${wo.runs} |
+
+Delta in assertion pass rate: ${(report.run_summary.delta.pass_rate * 100).toFixed(1)} points.
+`;
+}

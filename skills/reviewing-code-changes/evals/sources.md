@@ -20,3 +20,30 @@ Martian Code Review Bench: <https://github.com/withmartian/code-review-benchmark
 The more-itertools cases come from commits after mid-2026, later than the training data of the models tested in December 2026. The Martian cases are public since 2025 and may be known to the model.
 
 Train cases are the only ones whose failures may change the skill. Held-out cases measure it. The skill's author had read every case's known issues before writing it, so held-out results are an upper bound.
+
+## Re-running the benchmark
+
+The cases are fetched from public git history at build time. Run these commands from the repository root, in Git Bash on Windows.
+
+```bash
+sh skills/reviewing-code-changes/evals/build_workspaces.sh ../rcc-workspaces
+```
+
+On a Claude subscription, these runs count against its 5-hour window. Here is a split into batches, each a fraction of a window. All batches must use the same options. Before each batch, check your usage page (claude.ai/settings/usage); use claude.ai and Claude Code as little as possible while a batch runs.
+
+| Batch | Cases | Claude runs | Run it with |
+|---|---|---|---|
+| A | 7, 8, 9, 10 (more-itertools, small diffs) | 24 reviews | `--only 7,8,9,10` |
+| B | 1, 2, 4 (Sentry, Grafana, Keycloak) | 18 reviews | `--only 1,2,4` |
+| C | 3, 5, 6 (Cal.com ×2, Discourse) | 18 reviews | `--only 3,5,6` |
+| D | grading of the 10 cases, then the report | 10 graders | `--stage grade`, then `--stage report` |
+
+```bash
+npm run evals -- reviewing-code-changes --workspace ../rcc-workspaces --runs 3 --allow-exec --only 7,8,9,10
+```
+
+- **A** runs first and calibrates the rest: compare your usage page before and after it. Plan B and C from what it used; if A took under a third of a window, B and C fit in one window together.
+- **Exit code 3** means the runner paused. That happens on a limit, at `--stop-at` (80 % by default), or at `--max-runs`. Run the same command again after the reset; finished runs are kept.
+- **`--stage status`** shows what is done for each case.
+- **The weekly limit** also counts. The whole benchmark is about 70 long runs; spread the batches over several days if your week is already busy.
+- **`--allow-exec`** lets reviews run the project's tests. Package installs and the network are denied. In practice only the more-itertools cases can run, and the others are reviewed by reading.

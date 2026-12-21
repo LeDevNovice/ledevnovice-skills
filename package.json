@@ -16,6 +16,7 @@
     "catalog:check": "node tools/catalog.ts --check",
     "new": "node tools/new-skill.ts",
     "triggers": "node tools/triggers.ts",
+    "evals": "node tools/run-evals.ts",
     "benchmark:record": "node tools/record-benchmark.ts",
     "typecheck": "tsc --noEmit",
     "test": "node --test \"tests/**/*.test.ts\"",

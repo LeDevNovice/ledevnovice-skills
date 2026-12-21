@@ -1,0 +1,181 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buildReport, caseDirOf, planRuns, scoreGrade, shuffle, summarizeEvalStream } from "../tools/lib/eval-runner.ts";
+import { toCommitted } from "../tools/record-benchmark.ts";
+import { addSkill, makeRepo, node } from "./helpers.ts";
+
+const EVALS = {
+  skill_name: "reviewing-things",
+  evals: [
+    { id: 1, prompt: "Review WORKSPACE/case-a/repo please", expected_output: "Finds the bug", assertions: ["Finds the bug", "Verdict is Changes requested"] },
+    { id: 2, prompt: "Review WORKSPACE/case-b/repo please", expected_output: "Approves", assertions: ["Approves"] },
+    { id: 3, prompt: "Review WORKSPACE/case-c/repo please", expected_output: "Approves", assertions: ["Approves"] },
+  ],
+};
+
+/**
+ * A fake Claude Code, run by this Node binary on every OS. It reports the skills
+ * it finds like the real one, answers as a reviewer or, with --json-schema, as a
+ * grader that passes every assertion of the replies written with the skill.
+ * FAKE_STATE counts calls; FAKE_LIMIT_AT and FAKE_WARN_AT simulate the plan limit;
+ * FAKE_PERSONAL_SKILLS plays skills installed in the user's own ~/.claude.
+ */
+const FAKE = String.raw`
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
+const args = process.argv.slice(2);
+const prompt = readFileSync(0, "utf8");
+const state = process.env.FAKE_STATE;
+const n = (existsSync(state) ? Number(readFileSync(state, "utf8")) : 0) + 1;
+writeFileSync(state, String(n));
+const skillsDir = ".claude/skills";
+const personal = (process.env.FAKE_PERSONAL_SKILLS ?? "").split(",").filter(Boolean);
+const skills = args.includes("--disable-slash-commands") ? [] : [...personal, ...(existsSync(skillsDir) ? readdirSync(skillsDir) : [])];
+out({ type: "system", subtype: "init", model: "fake-model", skills });
+if (Number(process.env.FAKE_LIMIT_AT) === n) {
+  out({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: 1900000000 } });
+  out({ type: "result", subtype: "success", is_error: true, api_error_status: 429, result: "You've hit your session limit · resets 3:45pm" });
+  process.exit(1);
+}
+if (Number(process.env.FAKE_WARN_AT) === n) out({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", utilization: 0.9 } });
+if (!prompt.includes("Environment notes") && !args.includes("--json-schema")) { out({ type: "result", is_error: true, result: "bad prompt" }); process.exit(1); }
+if (args.includes("--json-schema")) {
+  const labels = [...prompt.matchAll(/<reply label="(R\d+)">\n([^]*?)\n<\/reply>/g)];
+  const assertions = [...prompt.matchAll(/^- (.+)$/gm)].map((m) => m[1]).filter((a) => !a.startsWith("Use the"));
+  const replies = labels.map(([, label, text]) => {
+    const good = text.includes("with skill");
+    return {
+      label, verdict: good ? "changes_requested" : "approve",
+      findings: good ? [{ summary: "the bug", matches: "K1", label: "golden", blocking: true }] : [{ summary: "style", matches: null, label: "invalid", blocking: false }],
+      assertions: assertions.map((a, i) => ({ text: a, passed: good || i > 0 })),
+      usefulness: good ? 5 : 3,
+    };
+  });
+  out({ type: "result", is_error: false, result: "", structured_output: { known_issues: [{ id: "K1", summary: "the bug", status: "confirmed" }], replies } });
+} else {
+  const used = prompt.includes("Use the reviewing-things skill") && skills.includes("reviewing-things");
+  if (used) out({ type: "assistant", message: { content: [{ type: "tool_use", name: "Skill", input: { skill: "reviewing-things" } }] } });
+  if (!existsSync(prompt.match(/Review (\S+) please/)[1])) { out({ type: "result", is_error: true, result: "case not copied" }); process.exit(1); }
+  out({ type: "result", is_error: false, result: used ? "Verdict: Changes requested (with skill)" : "Looks fine", total_cost_usd: 0.5, num_turns: 4, modelUsage: { m: { inputTokens: 1000, outputTokens: 200 } } });
+}
+`;
+
+function setup(): { root: string; workspace: string; fake: string; state: string } {
+  const root = makeRepo();
+  addSkill(root, "reviewing-things", { evals: EVALS });
+  const workspace = mkdtempSync(join(tmpdir(), "eval-ws-"));
+  for (const c of ["case-a", "case-b", "case-c"]) {
+    mkdirSync(join(workspace, c, "repo"), { recursive: true });
+    writeFileSync(join(workspace, c, "repo", "file.txt"), c);
+  }
+  const fake = join(root, "fake-claude.mjs");
+  writeFileSync(fake, FAKE);
+  return { root, workspace, fake, state: join(root, "calls.txt") };
+}
+
+function evals(s: ReturnType<typeof setup>, extra: string[], env: Record<string, string> = {}): ReturnType<typeof node> {
+  return node(["tools/run-evals.ts", "reviewing-things", "--root", s.root, "--workspace", s.workspace, "--runs", "1", "--claude", process.execPath, "--claude-arg", s.fake, ...extra], { env: { FAKE_STATE: s.state, ...env } });
+}
+
+const iteration = (root: string): string => join(root, "reviewing-things-workspace", "iteration-1");
+const calls = (s: ReturnType<typeof setup>): number => Number(readFileSync(s.state, "utf8"));
+
+test("evals: the plan covers each case, config and run once; case folders come from the prompt", () => {
+  const plan = planRuns(EVALS.evals, 2, [1]);
+  assert.equal(plan.length, 4);
+  assert.deepEqual(new Set(plan.map((p) => `${p.config}-${p.run}`)), new Set(["with_skill-1", "without_skill-1", "with_skill-2", "without_skill-2"]));
+  assert.equal(caseDirOf("look at WORKSPACE/mit-zip/repo now"), "mit-zip");
+  assert.equal(caseDirOf("no workspace here"), undefined);
+  assert.deepEqual(shuffle([1, 2, 3, 4, 5], 7), shuffle([1, 2, 3, 4, 5], 7), "the blind order can be repeated");
+});
+
+test("evals: a limit rejection, a 429 or a limit message stops the run; warnings carry utilization", () => {
+  const rejected = summarizeEvalStream([JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: 5 } })]);
+  assert.equal(rejected.limitHit, true);
+  assert.equal(rejected.resetsAt, 5);
+  assert.equal(summarizeEvalStream([JSON.stringify({ type: "result", is_error: true, api_error_status: 429, result: "x" })]).limitHit, true);
+  assert.equal(summarizeEvalStream([JSON.stringify({ type: "result", is_error: true, result: "You've hit your weekly limit · resets Mon" })]).limitHit, true);
+  assert.equal(summarizeEvalStream([JSON.stringify({ type: "result", is_error: false, result: "the usage limit of this API is fine" })]).limitHit, false, "only errors count");
+  assert.equal(summarizeEvalStream([JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", utilization: 85 } })]).utilization, 0.85);
+});
+
+test("evals CLI: reviews run in isolated copies, with and without the skill, and are not run twice", () => {
+  const s = setup();
+  const first = evals(s, ["--stage", "review", "--only", "1"], { FAKE_PERSONAL_SKILLS: "reviewing-patches" });
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  const runs = join(iteration(s.root), "runs", "1");
+  assert.deepEqual(readdirSync(runs).sort(), ["with_skill-1.json", "without_skill-1.json"]);
+  const withSkill = JSON.parse(readFileSync(join(runs, "with_skill-1.json"), "utf8")) as { reply: string; skill_used: boolean; tokens: number };
+  assert.equal(withSkill.skill_used, true);
+  assert.match(withSkill.reply, /with skill/);
+  assert.equal(withSkill.tokens, 1200);
+  assert.equal((JSON.parse(readFileSync(join(runs, "without_skill-1.json"), "utf8")) as { skill_used: boolean }).skill_used, false);
+  assert.equal(calls(s), 2);
+  assert.equal(evals(s, ["--stage", "review", "--only", "1"]).status, 0);
+  assert.equal(calls(s), 2, "finished runs are skipped");
+  assert.deepEqual(readdirSync(s.workspace).sort(), ["case-a", "case-b", "case-c"], "the workspace itself is never touched");
+});
+
+test("evals CLI: a usage limit pauses with exit 3, discards that run, and the next call resumes", () => {
+  const s = setup();
+  const paused = evals(s, ["--stage", "review"], { FAKE_LIMIT_AT: "3" });
+  assert.equal(paused.status, 3, paused.stdout + paused.stderr);
+  assert.match(paused.stdout, /usage limit reached/);
+  const done = (): number => readdirSync(join(iteration(s.root), "runs")).flatMap((d) => readdirSync(join(iteration(s.root), "runs", d))).length;
+  assert.equal(done(), 2);
+  assert.equal(evals(s, ["--stage", "review"]).status, 0);
+  assert.equal(done(), 6);
+});
+
+test("evals CLI: stops before the next run past --stop-at, and after --max-runs", () => {
+  const s = setup();
+  const warned = evals(s, ["--stage", "review", "--stop-at", "80"], { FAKE_WARN_AT: "2" });
+  assert.equal(warned.status, 3, warned.stdout + warned.stderr);
+  assert.match(warned.stdout, /90% of a usage window used/);
+  assert.equal(calls(s), 2, "the warned run is kept, no new run starts");
+  const capped = evals(s, ["--stage", "review", "--max-runs", "1"]);
+  assert.equal(capped.status, 3);
+  assert.equal(calls(s), 3);
+});
+
+test("evals CLI: an iteration keeps its options; changing one needs a new iteration", () => {
+  const s = setup();
+  assert.equal(evals(s, ["--stage", "review", "--only", "1"]).status, 0);
+  const changed = evals(s, ["--stage", "review", "--only", "2", "--model", "other"]);
+  assert.equal(changed.status, 2);
+  assert.match(changed.stderr, /started with model=opus/);
+});
+
+test("evals CLI: grading is blind and the report records with benchmark:record", () => {
+  const s = setup();
+  const all = evals(s, ["--stage", "all"]);
+  assert.equal(all.status, 0, all.stdout + all.stderr);
+  assert.match(all.stdout, /Record it: npm run benchmark:record/);
+  const grade = JSON.parse(readFileSync(join(iteration(s.root), "grades", "1.json"), "utf8")) as { mapping: Record<string, { config: string }> };
+  assert.deepEqual(Object.keys(grade.mapping).sort(), ["R1", "R2"]);
+  const report = JSON.parse(readFileSync(join(iteration(s.root), "benchmark.json"), "utf8")) as Parameters<typeof toCommitted>[0] & { details: { with_skill: { precision: number }; without_skill: { precision: number } } };
+  assert.equal(report.run_summary.with_skill.pass_rate.mean, 1);
+  assert.ok(report.run_summary.delta.pass_rate > 0);
+  assert.equal(report.details.with_skill.precision, 1);
+  assert.equal(report.details.without_skill.precision, 0);
+  assert.doesNotThrow(() => toCommitted(report, { date: "2026-12-21", skill_version: "0.1.0", model: "m", runs_per_eval: 1, eval_count: 3 }));
+  assert.ok(existsSync(join(iteration(s.root), "summary.md")));
+});
+
+test("evals: scores ignore rejected known issues and count blocking false findings", () => {
+  const scored = scoreGrade(1, {
+    known_issues: [{ id: "K1", summary: "a", status: "confirmed" }, { id: "K2", summary: "b", status: "rejected" }],
+    replies: [{ label: "R1", verdict: "changes_requested", usefulness: 4, assertions: [{ text: "x", passed: true }, { text: "y", passed: false }], findings: [
+      { summary: "a", matches: "K1", label: "golden", blocking: true },
+      { summary: "b", matches: "K2", label: "golden", blocking: true },
+      { summary: "c", matches: null, label: "invalid", blocking: true },
+    ] }],
+  }, { R1: { config: "with_skill", run: 1, skill_used: true } });
+  assert.equal(scored[0]?.recallHit, 1);
+  assert.equal(scored[0]?.recallOf, 1);
+  assert.equal(scored[0]?.blockingInvalid, 1);
+  assert.equal(buildReport(scored).run_summary.with_skill.pass_rate.mean, 0.5);
+});
