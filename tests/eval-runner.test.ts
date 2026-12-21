@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildReport, caseDirOf, planRuns, scoreGrade, setupProblem, shuffle, summarizeEvalStream } from "../tools/lib/eval-runner.ts";
+import { buildReport, caseDirOf, planRuns, repoPathOf, scoreGrade, setupProblem, shuffle, summarizeEvalStream } from "../tools/lib/eval-runner.ts";
 import { toCommitted } from "../tools/record-benchmark.ts";
 import { addSkill, makeRepo, node } from "./helpers.ts";
 
@@ -22,25 +22,28 @@ const EVALS = {
  * grader that passes every assertion of the replies written with the skill.
  * FAKE_STATE counts calls; FAKE_LIMIT_AT and FAKE_WARN_AT simulate the plan limit;
  * FAKE_PERSONAL_SKILLS plays skills installed in the user's own ~/.claude;
- * FAKE_DENY_READ plays a permission setup that refuses every read.
+ * FAKE_DENY_READ plays a permission setup that refuses every read, and
+ * FAKE_DENY_ONE_GIT a single refused command that the agent works around.
  */
 const FAKE = String.raw`
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 const args = process.argv.slice(2);
 const prompt = readFileSync(0, "utf8");
 const state = process.env.FAKE_STATE;
 const n = (existsSync(state) ? Number(readFileSync(state, "utf8")) : 0) + 1;
 writeFileSync(state, String(n));
-const addDir = args[args.indexOf("--add-dir") + 1];
-if (!args.includes("--add-dir") || !existsSync(addDir)) { out({ type: "result", is_error: true, result: "no --add-dir for the case folder" }); process.exit(1); }
+const target = (prompt.match(/Review (.+?) please/) ?? [])[1];
+// The runner must start the agent inside the repository: no cd, no git elsewhere.
+if (!target || realpathSync(process.cwd()) !== realpathSync(target)) { out({ type: "result", is_error: true, result: "not started in the repository: " + process.cwd() }); process.exit(1); }
 if (process.env.FAKE_DENY_READ) {
-  out({ type: "result", is_error: false, result: "I couldn't review this: every read was denied.", permission_denials: [{ tool_name: "Read", tool_input: { file_path: addDir + "/x" } }, { tool_name: "Bash", tool_input: { command: "pip install x" } }] });
+  out({ type: "result", is_error: false, result: "I couldn't review this: every read was denied.", permission_denials: [{ tool_name: "Read", tool_input: { file_path: target + "/x" } }, { tool_name: "Bash", tool_input: { command: "pip install x" } }] });
   process.exit(0);
 }
-const skillsDir = ".claude/skills";
+const denials = process.env.FAKE_DENY_ONE_GIT ? [{ tool_name: "Bash", tool_input: { command: "cd elsewhere && git log" } }] : [];
+const addDirs = args.flatMap((a, i) => (a === "--add-dir" ? [args[i + 1] + "/.claude/skills"] : []));
 const personal = (process.env.FAKE_PERSONAL_SKILLS ?? "").split(",").filter(Boolean);
-const skills = args.includes("--disable-slash-commands") ? [] : [...personal, ...(existsSync(skillsDir) ? readdirSync(skillsDir) : [])];
+const skills = args.includes("--disable-slash-commands") ? [] : [...personal, ...addDirs.flatMap((d) => (existsSync(d) ? readdirSync(d) : []))];
 out({ type: "system", subtype: "init", model: "fake-model", skills });
 if (Number(process.env.FAKE_LIMIT_AT) === n) {
   out({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: 1900000000 } });
@@ -65,8 +68,7 @@ if (args.includes("--json-schema")) {
 } else {
   const used = prompt.includes("Use the reviewing-things skill") && skills.includes("reviewing-things");
   if (used) out({ type: "assistant", message: { content: [{ type: "tool_use", name: "Skill", input: { skill: "reviewing-things" } }] } });
-  if (!existsSync(prompt.match(/Review (.+?) please/)[1])) { out({ type: "result", is_error: true, result: "case not copied" }); process.exit(1); }
-  out({ type: "result", is_error: false, result: used ? "Verdict: Changes requested (with skill)" : "Looks fine", total_cost_usd: 0.5, num_turns: 4, modelUsage: { m: { inputTokens: 1000, outputTokens: 200 } } });
+  out({ type: "result", is_error: false, result: used ? "Verdict: Changes requested (with skill)" : "Looks fine", total_cost_usd: 0.5, num_turns: 4, permission_denials: denials, modelUsage: { m: { inputTokens: 1000, outputTokens: 200 } } });
 }
 `;
 
@@ -96,6 +98,8 @@ test("evals: the plan covers each case, config and run once; case folders come f
   assert.deepEqual(new Set(plan.map((p) => `${p.config}-${p.run}`)), new Set(["with_skill-1", "without_skill-1", "with_skill-2", "without_skill-2"]));
   assert.equal(caseDirOf("look at WORKSPACE/mit-zip/repo now"), "mit-zip");
   assert.equal(caseDirOf("no workspace here"), undefined);
+  assert.equal(repoPathOf("last commit in WORKSPACE/grafana-webassets/repo. Review it"), "grafana-webassets/repo");
+  assert.equal(repoPathOf("Repo at WORKSPACE/keycloak-group-npe/repo, last commit."), "keycloak-group-npe/repo");
   assert.deepEqual(shuffle([1, 2, 3, 4, 5], 7), shuffle([1, 2, 3, 4, 5], 7), "the blind order can be repeated");
 });
 
@@ -199,10 +203,22 @@ test("evals CLI: a run whose reads were refused stops everything and saves nothi
 test("evals: expected denials (pip, network) are not setup problems; refused git and replies about refusals are", () => {
   const base = summarizeEvalStream([]);
   assert.equal(setupProblem({ ...base, denials: [{ tool: "Bash", input: "pip install requests" }, { tool: "WebFetch", input: "" }] }), undefined);
-  assert.match(setupProblem({ ...base, denials: [{ tool: "Bash", input: "git show HEAD" }] }) ?? "", /refused 1 read/);
+  assert.equal(setupProblem({ ...base, denials: [{ tool: "Bash", input: "cd x && git show HEAD" }] }), undefined, "one refused command is worked around");
+  const git = { tool: "Bash", input: "git show HEAD" };
+  assert.match(setupProblem({ ...base, denials: [git, git, git] }) ?? "", /refused 3 read/);
+  assert.match(setupProblem({ ...base, denials: [{ tool: "Grep", input: "x" }] }) ?? "", /refused 1 read/);
   assert.match(setupProblem({ ...base, text: 'This session is in "don\'t ask" mode, and it blocked every tool.' }) ?? "", /reply says/);
   assert.match(setupProblem({ ...base, text: "I couldn't review this change: the session denied every way of reading the repository." }) ?? "", /reply says/);
   assert.equal(setupProblem({ ...base, text: "Team admins are refused because the role check uses &&: you_do_not_have_permission." }), undefined, "a finding about permissions is not a refusal");
   assert.equal(setupProblem({ ...base, text: "Verdict: Changes requested. I couldn't run the tests here." }), undefined);
   assert.deepEqual(summarizeEvalStream([JSON.stringify({ type: "result", is_error: false, result: "x", permission_denials: [{ tool_name: "Grep", tool_input: { pattern: "foo" } }] })]).denials, [{ tool: "Grep", input: "foo" }]);
+});
+
+test("evals CLI: one refused command is kept as a warning, not a setup failure", () => {
+  const s = setup();
+  const r = evals(s, ["--stage", "review", "--only", "1"], { FAKE_DENY_ONE_GIT: "1" });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /\(1 refused command\(s\)\)/);
+  const saved = JSON.parse(readFileSync(join(iteration(s.root), "runs", "1", "with_skill-1.json"), "utf8")) as { denials: unknown[] };
+  assert.equal(saved.denials.length, 1);
 });
