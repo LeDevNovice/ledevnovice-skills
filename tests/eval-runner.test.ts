@@ -65,7 +65,7 @@ if (args.includes("--json-schema")) {
 } else {
   const used = prompt.includes("Use the reviewing-things skill") && skills.includes("reviewing-things");
   if (used) out({ type: "assistant", message: { content: [{ type: "tool_use", name: "Skill", input: { skill: "reviewing-things" } }] } });
-  if (!existsSync(prompt.match(/Review (\S+) please/)[1])) { out({ type: "result", is_error: true, result: "case not copied" }); process.exit(1); }
+  if (!existsSync(prompt.match(/Review (.+?) please/)[1])) { out({ type: "result", is_error: true, result: "case not copied" }); process.exit(1); }
   out({ type: "result", is_error: false, result: used ? "Verdict: Changes requested (with skill)" : "Looks fine", total_cost_usd: 0.5, num_turns: 4, modelUsage: { m: { inputTokens: 1000, outputTokens: 200 } } });
 }
 `;
