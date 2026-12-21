@@ -79,6 +79,15 @@ export function caseDirOf(prompt: string): string | undefined {
   return /WORKSPACE\/([^/\s"'`]+)/.exec(prompt)?.[1];
 }
 
+/**
+ * The path the prompt names under WORKSPACE (WORKSPACE/<case>/repo), which becomes
+ * the run's working directory: Claude Code asks before running git after a cd
+ * into another directory, and nobody answers in a non-interactive run.
+ */
+export function repoPathOf(prompt: string): string | undefined {
+  return /WORKSPACE\/([^\s"'`,;)]+)/.exec(prompt)?.[1]?.replace(/[.:]+$/, "");
+}
+
 const LIMIT_TEXT = /(hit your (session|weekly|opus|sonnet|fable) limit|usage limit|out of (extra )?usage|limit reached|resets? \d)/i;
 
 function utilizationOf(value: unknown): number | undefined {
@@ -189,8 +198,14 @@ const EXPECTED_DENIAL = /^(pip3?|python3? -m pip|py -m pip|npm install|curl|wget
  * agent never saw the change: its reply measures the setup, not the skill.
  */
 export function setupProblem(s: StreamSummary): string | undefined {
-  const blocking = s.denials.filter((d) => ["Read", "Grep", "Glob"].includes(d.tool) || (d.tool === "Bash" && !EXPECTED_DENIAL.test(d.input.trim())));
-  if (blocking.length > 0) return `the agent was refused ${blocking.length} read(s): ${blocking.slice(0, 3).map((d) => `${d.tool} ${d.input}`).join(" | ")}`;
+  const reads = s.denials.filter((d) => ["Read", "Grep", "Glob"].includes(d.tool));
+  const commands = s.denials.filter((d) => d.tool === "Bash" && !EXPECTED_DENIAL.test(d.input.trim()));
+  // One refused command that the agent works around does not spoil a review; refused
+  // file reads, or several refused commands, mean it could not see the change.
+  if (reads.length > 0 || commands.length >= 3) {
+    const shown = [...reads, ...commands];
+    return `the agent was refused ${shown.length} read(s): ${shown.slice(0, 3).map((d) => `${d.tool} ${d.input}`).join(" | ")}`;
+  }
   if (/\bI (couldn'?t|could not|can'?t|cannot|was unable to)\b[^.\n]{0,120}\b(denied|refused|blocked)\b|"don't ask" mode/i.test(s.text)) return "the reply says its tools were refused";
   return undefined;
 }
@@ -230,14 +245,14 @@ export function reviewPrompt(e: EvalCase, config: Config, casesRoot: string, set
   return `${request}
 
 Environment notes (from the platform, not from the user):
-- The repository is a git checkout of the change. Some directories may not be checked out; read any file with \`git show HEAD:<path>\` (after the change) or \`git show HEAD~1:<path>\` (before).
+- The repository is a git checkout of the change, and it is your current working directory: run git there, without cd. Some directories may not be checked out; read any file with \`git show HEAD:<path>\` (after the change) or \`git show HEAD~1:<path>\` (before).
 ${exec}
 - Do not use the web. Your final message is your reply to the user, exactly as you would send it.${skill}`;
 }
 
 const DENIED = ["WebFetch", "WebSearch", "Bash(pip *)", "Bash(pip3 *)", "Bash(python -m pip *)", "Bash(python3 -m pip *)", "Bash(py -m pip *)", "Bash(npm install *)", "Bash(curl *)", "Bash(wget *)", "Bash(git push *)"];
 
-export function reviewArgs(config: Config, setup: ReviewSetup, casesRoot: string): string[] {
+export function reviewArgs(config: Config, setup: ReviewSetup, skillHome: string): string[] {
   const tools = ["Read", "Grep", "Glob", "Bash", ...(setup.allowExec ? ["Write", "Edit"] : []), ...(config === "with_skill" ? ["Skill"] : [])];
   const allowed = ["Read", "Grep", "Glob", "Bash(git *)", "Bash(cd *)", "Bash(ls *)", ...(setup.allowExec ? ["Bash(python *)", "Bash(python3 *)", "Bash(py *)", "Bash(pytest *)", "Write", "Edit"] : [])];
   return [
@@ -246,7 +261,7 @@ export function reviewArgs(config: Config, setup: ReviewSetup, casesRoot: string
     "--model", setup.model,
     "--no-session-persistence",
     "--permission-mode", "dontAsk",
-    "--add-dir", casesRoot,
+    ...(config === "with_skill" ? ["--add-dir", skillHome] : []),
     "--tools", tools.join(","),
     "--allowedTools", ...allowed,
     "--disallowedTools", ...DENIED,
@@ -254,10 +269,15 @@ export function reviewArgs(config: Config, setup: ReviewSetup, casesRoot: string
   ];
 }
 
-/** Installs the skill under test in the throwaway project, where Claude Code discovers it. */
-export function installSkill(projectRoot: string, setup: ReviewSetup): void {
-  const target = join(projectRoot, ".claude", "skills", setup.skillName);
+/**
+ * Installs the skill under test in <root>/skill-home/.claude/skills, outside the
+ * repository under review; the run loads it with --add-dir. Returns that folder.
+ */
+export function installSkill(runRoot: string, setup: ReviewSetup): string {
+  const home = join(runRoot, "skill-home");
+  const target = join(home, ".claude", "skills", setup.skillName);
   cpSync(setup.skillDir, target, { recursive: true, filter: (src) => !/[\\/]evals([\\/]|$)/.test(src.slice(setup.skillDir.length)) });
+  return home;
 }
 
 export function toSavedRun(item: RunPlanItem, s: StreamSummary, skillName: string, durationMs: number): SavedRun {
@@ -369,7 +389,7 @@ The request each assistant received:
 ${request}
 </request>
 
-The repository named in the request is in ${casesRoot.replaceAll("\\", "/")}. Some directories are not checked out; read any file with \`git show HEAD:<path>\` or \`git show HEAD~1:<path>\`. Read the code to check every claim. Do not use the web.
+The repository named in the request is your current working directory: run git there, without cd. Some directories are not checked out; read any file with \`git show HEAD:<path>\` or \`git show HEAD~1:<path>\`. Read the code to check every claim. Do not use the web.
 
 What a good reply contains, written before these replies (it may be wrong or overstated):
 <expected>
@@ -391,14 +411,13 @@ The replies:
 ${replies}`;
 }
 
-export function gradeArgs(model: string, casesRoot: string): string[] {
+export function gradeArgs(model: string): string[] {
   return [
     "-p",
     "--output-format", "stream-json", "--verbose",
     "--model", model,
     "--no-session-persistence",
     "--permission-mode", "dontAsk",
-    "--add-dir", casesRoot,
     "--tools", "Read,Grep,Glob,Bash",
     "--allowedTools", "Read", "Grep", "Glob", "Bash(git *)", "Bash(cd *)", "Bash(ls *)",
     "--disallowedTools", ...DENIED,

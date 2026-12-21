@@ -17,7 +17,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
-  CONFIGS, buildReport, caseDirOf, setupProblem, gradeArgs, gradePrompt, installSkill, parseGrade, planRuns, prepareCase,
+  CONFIGS, buildReport, caseDirOf, repoPathOf, setupProblem, gradeArgs, gradePrompt, installSkill, parseGrade, planRuns, prepareCase,
   readSavedRuns, reportMarkdown, reviewArgs, reviewPrompt, runClaude, runFile, saveJson, scoreGrade, shuffle, toSavedRun,
   type Config, type EvalCase, type ReviewSetup, type StreamSummary,
 } from "./lib/eval-runner.ts";
@@ -124,15 +124,14 @@ async function review(): Promise<boolean> {
   for (const item of todo) {
     if (!budgetLeft()) return false;
     const e = evals.find((x) => x.id === item.evalId)!;
-    const caseDir = caseDirOf(e.prompt);
-    const run = prepareCase(ws, caseDir);
+    const run = prepareCase(ws, caseDirOf(e.prompt));
     try {
-      if (item.config === "with_skill") installSkill(run.root, setup);
+      const skillHome = item.config === "with_skill" ? installSkill(run.root, setup) : "";
       const started = Date.now();
       claudeCalls++;
       const s = await runClaude({
-        command: values.claude, leadingArgs: values["claude-arg"], args: reviewArgs(item.config, setup, join(run.root, "cases")),
-        prompt: reviewPrompt(e, item.config, join(run.root, "cases"), setup), cwd: run.root, timeoutMs,
+        command: values.claude, leadingArgs: values["claude-arg"], args: reviewArgs(item.config, setup, skillHome),
+        prompt: reviewPrompt(e, item.config, join(run.root, "cases"), setup), cwd: join(run.root, "cases", repoPathOf(e.prompt) ?? ""), timeoutMs,
       });
       checkLimits(s);
       const problem = setupProblem(s);
@@ -145,10 +144,10 @@ async function review(): Promise<boolean> {
       failures = 0;
       if (item.config === "with_skill" && !s.loadedSkills.includes(skillName)) fail(`Claude Code did not load ${skillName} in the with_skill run: setup problem, nothing saved`, 1);
       if (item.config === "without_skill" && s.loadedSkills.length > 0) fail(`skills were loaded in a without_skill run (${s.loadedSkills.join(", ")}): nothing saved`, 1);
-      const saved = toSavedRun(item, s, skillName, Date.now() - started);
+      const saved = { ...toSavedRun(item, s, skillName, Date.now() - started), denials: s.denials };
       saveJson(runFile(iterationDir, item), saved);
       const tokens = saved.tokens ? `, ${Math.round(saved.tokens / 1000)}k tokens` : "";
-      const used = item.config === "with_skill" && !saved.skill_used ? " (skill not invoked)" : "";
+      const used = (item.config === "with_skill" && !saved.skill_used ? " (skill not invoked)" : "") + (s.denials.length ? ` (${s.denials.length} refused command(s))` : "");
       console.log(`✓ eval ${item.evalId} ${item.config} #${item.run}${tokens}${used}`);
       if (!checkLimits(s)) return false;
     } finally {
@@ -176,8 +175,8 @@ async function grade(): Promise<boolean> {
     try {
       claudeCalls++;
       const s = await runClaude({
-        command: values.claude, leadingArgs: values["claude-arg"], args: gradeArgs(values.model, join(run.root, "cases")),
-        prompt: gradePrompt(e, join(run.root, "cases"), labelled), cwd: run.root, timeoutMs,
+        command: values.claude, leadingArgs: values["claude-arg"], args: gradeArgs(values.model),
+        prompt: gradePrompt(e, join(run.root, "cases"), labelled), cwd: join(run.root, "cases", repoPathOf(e.prompt) ?? ""), timeoutMs,
       });
       checkLimits(s);
       const problem = setupProblem(s);
