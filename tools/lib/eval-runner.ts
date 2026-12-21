@@ -39,6 +39,8 @@ export interface StreamSummary {
   resetsAt?: number | undefined;
   /** Highest plan utilization reported by rate_limit_event, from 0 to 1. */
   utilization?: number | undefined;
+  /** Which window that utilization is about, when Claude Code says (five_hour, seven_day...). */
+  window?: string | undefined;
   loadedSkills: string[];
   invokedSkills: string[];
   model?: string | undefined;
@@ -110,7 +112,11 @@ export function summarizeEvalStream(lines: string[]): StreamSummary {
     } else if (event["type"] === "rate_limit_event") {
       const info = (event["rate_limit_info"] ?? {}) as Record<string, unknown>;
       const u = utilizationOf(info["utilization"]);
-      if (u !== undefined) summary.utilization = Math.max(summary.utilization ?? 0, u);
+      if (u !== undefined && u >= (summary.utilization ?? 0)) {
+        summary.utilization = u;
+        const kind = info["rateLimitType"] ?? info["rate_limit_type"];
+        if (typeof kind === "string") summary.window = kind;
+      }
       if (typeof info["resetsAt"] === "number") summary.resetsAt = info["resetsAt"];
       if (info["status"] === "rejected") summary.limitHit = true;
     } else if (event["type"] === "assistant") {

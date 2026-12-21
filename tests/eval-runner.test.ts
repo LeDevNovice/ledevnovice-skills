@@ -50,7 +50,7 @@ if (Number(process.env.FAKE_LIMIT_AT) === n) {
   out({ type: "result", subtype: "success", is_error: true, api_error_status: 429, result: "You've hit your session limit · resets 3:45pm" });
   process.exit(1);
 }
-if (Number(process.env.FAKE_WARN_AT) === n) out({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", utilization: 0.9 } });
+if (Number(process.env.FAKE_WARN_AT) === n) out({ type: "rate_limit_event", rate_limit_info: { status: "allowed_warning", utilization: 0.9, rateLimitType: "five_hour" } });
 if (!prompt.includes("Environment notes") && !args.includes("--json-schema")) { out({ type: "result", is_error: true, result: "bad prompt" }); process.exit(1); }
 if (args.includes("--json-schema")) {
   const labels = [...prompt.matchAll(/<reply label="(R\d+)">\n([^]*?)\n<\/reply>/g)];
@@ -145,7 +145,9 @@ test("evals CLI: stops before the next run past --stop-at, and after --max-runs"
   const s = setup();
   const warned = evals(s, ["--stage", "review", "--stop-at", "80"], { FAKE_WARN_AT: "2" });
   assert.equal(warned.status, 3, warned.stdout + warned.stderr);
-  assert.match(warned.stdout, /90% of a usage window used/);
+  assert.match(warned.stdout, /90% of the five_hour window used/);
+  assert.equal(warned.stdout.match(/⏸/g)?.length, 1, "the stop message is printed once");
+  assert.match(warned.stdout, /~\$0\.50 \(this batch ~\$1\.00\)/, "each run shows its estimated cost and the batch total");
   assert.equal(calls(s), 2, "the warned run is kept, no new run starts");
   const capped = evals(s, ["--stage", "review", "--max-runs", "1"]);
   assert.equal(capped.status, 3);
