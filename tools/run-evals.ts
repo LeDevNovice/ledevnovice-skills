@@ -96,18 +96,27 @@ function needWorkspace(): string {
   return workspace;
 }
 
-/** Stops the whole command when the plan's limit is close or hit. Returns true to go on. */
-function checkLimits(s: StreamSummary): boolean {
-  if (s.limitHit) {
-    const when = s.resetsAt ? ` It resets at ${new Date(s.resetsAt * 1000).toLocaleString()}.` : "";
-    console.log(`⏸ usage limit reached: this run was discarded.${when} Run the same command again after the reset.`);
-    process.exit(PAUSED);
-  }
-  if (s.utilization !== undefined && s.utilization >= stopAt) {
-    console.log(`⏸ ${(s.utilization * 100).toFixed(0)}% of a usage window used (stop at ${values["stop-at"]}%). Run the same command again after the reset.`);
-    return false;
-  }
-  return true;
+/** A limit rejected the run: nothing it produced counts, so stop right away. */
+function exitOnLimit(s: StreamSummary): void {
+  if (!s.limitHit) return;
+  const when = s.resetsAt ? ` It resets at ${new Date(s.resetsAt * 1000).toLocaleString()}.` : "";
+  console.log(`⏸ usage limit reached: this run was discarded.${when} Run the same command again after the reset.`);
+  process.exit(PAUSED);
+}
+
+/** After a saved run: false when the plan reports --stop-at percent of a window used. */
+function belowStopAt(s: StreamSummary): boolean {
+  if (s.utilization === undefined || s.utilization < stopAt) return true;
+  const window = s.window ? `the ${s.window} window` : "a usage window";
+  console.log(`⏸ ${(s.utilization * 100).toFixed(0)}% of ${window} used (stop at ${values["stop-at"]}%). Run the same command again after the reset.`);
+  return false;
+}
+
+let batchCost = 0;
+function costNote(cost: number | undefined): string {
+  if (cost === undefined) return "";
+  batchCost += cost;
+  return `, ~$${cost.toFixed(2)} (this batch ~$${batchCost.toFixed(2)})`;
 }
 
 function budgetLeft(): boolean {
@@ -133,7 +142,7 @@ async function review(): Promise<boolean> {
         command: values.claude, leadingArgs: values["claude-arg"], args: reviewArgs(item.config, setup, skillHome),
         prompt: reviewPrompt(e, item.config, join(run.root, "cases"), setup), cwd: join(run.root, "cases", repoPathOf(e.prompt) ?? ""), timeoutMs,
       });
-      checkLimits(s);
+      exitOnLimit(s);
       const problem = setupProblem(s);
       if (problem) fail(`eval ${item.evalId} ${item.config} #${item.run}: ${problem}. Nothing saved; this is a setup problem, not a result.`, 1);
       if (s.isError || !s.text.trim()) {
@@ -148,8 +157,8 @@ async function review(): Promise<boolean> {
       saveJson(runFile(iterationDir, item), saved);
       const tokens = saved.tokens ? `, ${Math.round(saved.tokens / 1000)}k tokens` : "";
       const used = (item.config === "with_skill" && !saved.skill_used ? " (skill not invoked)" : "") + (s.denials.length ? ` (${s.denials.length} refused command(s))` : "");
-      console.log(`✓ eval ${item.evalId} ${item.config} #${item.run}${tokens}${used}`);
-      if (!checkLimits(s)) return false;
+      console.log(`✓ eval ${item.evalId} ${item.config} #${item.run}${tokens}${costNote(saved.cost_usd)}${used}`);
+      if (!belowStopAt(s)) return false;
     } finally {
       run.cleanUp();
     }
@@ -178,14 +187,14 @@ async function grade(): Promise<boolean> {
         command: values.claude, leadingArgs: values["claude-arg"], args: gradeArgs(values.model),
         prompt: gradePrompt(e, join(run.root, "cases"), labelled), cwd: join(run.root, "cases", repoPathOf(e.prompt) ?? ""), timeoutMs,
       });
-      checkLimits(s);
+      exitOnLimit(s);
       const problem = setupProblem(s);
       if (problem) fail(`eval ${e.id} grader: ${problem}. Nothing saved.`, 1);
       const g = s.isError ? undefined : parseGrade(s);
       if (!g) fail(`eval ${e.id}: the grader returned no usable grade: ${s.errorText || s.text.slice(0, 300)}`, 1);
       saveJson(gradePath, { mapping, grade: g, model: s.model, tokens: s.tokens, date: new Date().toISOString() });
-      console.log(`✓ eval ${e.id} graded`);
-      if (!checkLimits(s)) return false;
+      console.log(`✓ eval ${e.id} graded${costNote(s.costUsd)}`);
+      if (!belowStopAt(s)) return false;
     } finally {
       run.cleanUp();
     }
