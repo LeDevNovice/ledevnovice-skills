@@ -144,7 +144,11 @@ async function review(): Promise<boolean> {
       });
       exitOnLimit(s);
       const problem = setupProblem(s);
-      if (problem) fail(`eval ${item.evalId} ${item.config} #${item.run}: ${problem}. Nothing saved; this is a setup problem, not a result.`, 1);
+      if (problem) {
+        const kept = join(iterationDir, "rejected", String(item.evalId), `${item.config}-${item.run}-${Date.now()}.json`);
+        saveJson(kept, { ...toSavedRun(item, s, skillName, Date.now() - started), denials: s.denials, problem });
+        fail(`eval ${item.evalId} ${item.config} #${item.run}: ${problem}. Not counted; the reply is kept in ${kept}.`, 1);
+      }
       if (s.isError || !s.text.trim()) {
         console.error(`✗ eval ${item.evalId} ${item.config} #${item.run}: ${s.errorText || s.stderr.trim().slice(0, 300) || "empty reply"}`);
         if (++failures >= 2) fail("two failed runs in a row: fix the cause above, then run the command again", 1);
