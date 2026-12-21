@@ -212,7 +212,9 @@ export function setupProblem(s: StreamSummary): string | undefined {
     const shown = [...reads, ...commands];
     return `the agent was refused ${shown.length} read(s): ${shown.slice(0, 3).map((d) => `${d.tool} ${d.input}`).join(" | ")}`;
   }
-  if (/\bI (couldn'?t|could not|can'?t|cannot|was unable to)\b[^.\n]{0,120}\b(denied|refused|blocked)\b|"don't ask" mode/i.test(s.text)) return "the reply says its tools were refused";
+  // Only wording that describes a total blockage: a review may say that one
+  // command was blocked and still be a full review.
+  if (/"don't ask" mode|\b(denied|refused|blocked) (every|all)\b/i.test(s.text)) return "the reply says its tools were refused";
   return undefined;
 }
 

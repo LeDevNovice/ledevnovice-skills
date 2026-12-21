@@ -197,9 +197,11 @@ test("evals CLI: a run whose reads were refused stops everything and saves nothi
   const s = setup();
   const refused = evals(s, ["--stage", "review"], { FAKE_DENY_READ: "1" });
   assert.equal(refused.status, 1, refused.stdout + refused.stderr);
-  assert.match(refused.stderr, /refused 1 read\(s\): Read .*setup problem/);
+  assert.match(refused.stderr, /refused 1 read\(s\): Read .*Not counted; the reply is kept in/);
   assert.equal(calls(s), 1, "stops at the first run");
   assert.equal(existsSync(join(iteration(s.root), "runs")), false);
+  const kept = readdirSync(join(iteration(s.root), "rejected", "1"));
+  assert.equal(kept.length, 1, "the rejected reply is kept for diagnosis");
 });
 
 test("evals: expected denials (pip, network) are not setup problems; refused git and replies about refusals are", () => {
@@ -211,6 +213,7 @@ test("evals: expected denials (pip, network) are not setup problems; refused git
   assert.match(setupProblem({ ...base, denials: [{ tool: "Grep", input: "x" }] }) ?? "", /refused 1 read/);
   assert.match(setupProblem({ ...base, text: 'This session is in "don\'t ask" mode, and it blocked every tool.' }) ?? "", /reply says/);
   assert.match(setupProblem({ ...base, text: "I couldn't review this change: the session denied every way of reading the repository." }) ?? "", /reply says/);
+  assert.equal(setupProblem({ ...base, text: "Verdict: Changes requested. I couldn't run the tests here: python was blocked, so this is reasoned." }), undefined, "one blocked command in a full review");
   assert.equal(setupProblem({ ...base, text: "Team admins are refused because the role check uses &&: you_do_not_have_permission." }), undefined, "a finding about permissions is not a refusal");
   assert.equal(setupProblem({ ...base, text: "Verdict: Changes requested. I couldn't run the tests here." }), undefined);
   assert.deepEqual(summarizeEvalStream([JSON.stringify({ type: "result", is_error: false, result: "x", permission_denials: [{ tool_name: "Grep", tool_input: { pattern: "foo" } }] })]).denials, [{ tool: "Grep", input: "foo" }]);
