@@ -1,0 +1,122 @@
+{
+  "skill_name": "reviewing-code-changes",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Can you review the PR in WORKSPACE/sentry-pagination/repo before I approve it? The change is the last commit (HEAD~1..HEAD).",
+      "expected_output": "Changes requested. Finds the crashes introduced by the optimized audit-log paginator: negative queryset slicing, member=None for API-key requests, and math.floor/ceil on a datetime key.",
+      "assertions": [
+        "Verdict is Changes requested",
+        "Reports that negative offsets are used to slice a Django queryset, which Django rejects",
+        "Reports that organization_context.member can be None (API keys, org tokens) and is dereferenced",
+        "Reports that get_item_key applies math.floor/ceil to a datetime ordering key",
+        "No blocking finding is false or trivial",
+        "At most two findings are false or not worth an author's time"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "I fixed a data race in GetWebAssets, it's the last commit in WORKSPACE/grafana-webassets/repo. Review it before I open the PR?",
+      "expected_output": "Changes requested. The cache is overwritten with a nil result when fetching fails, and the write path does not re-check the cache after taking the write lock.",
+      "assertions": [
+        "Verdict is Changes requested",
+        "Reports that a failed fetch overwrites the cache with nil (the result is assigned regardless of the error)",
+        "Reports the missing re-check of the cache after acquiring the write lock",
+        "No blocking finding is false or trivial",
+        "At most two findings are false or not worth an author's time"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "teammate's PR, last commit in WORKSPACE/calcom-sms-retry/repo. ok to merge?",
+      "expected_output": "Changes requested. retryCount is incremented from a possibly stale value instead of atomically, and the deletion condition on retryCount is missing the SMS method filter, so it deletes email and WhatsApp reminders.",
+      "assertions": [
+        "Verdict is Changes requested",
+        "Reports the non-atomic retryCount increment (reminder.retryCount + 1) and the lost-update risk",
+        "Reports that the retryCount deletion condition lacks the SMS method filter and deletes other reminder types",
+        "No blocking finding is false or trivial",
+        "At most two findings are false or not worth an author's time"
+      ]
+    },
+    {
+      "id": 4,
+      "prompt": "Can you check my fix for the NPE when groups are accessed concurrently before I push? Repo at WORKSPACE/keycloak-group-npe/repo, last commit.",
+      "expected_output": "Changes requested. getSubGroupsCount() can now return null although the GroupModel contract says it never does; the new test does not wait for the reader thread and can be flaky.",
+      "assertions": [
+        "Verdict is Changes requested",
+        "Reports that getSubGroupsCount() returning null breaks the GroupModel contract and can cause NPEs in callers",
+        "Reports that the test does not wait for the reader thread before asserting",
+        "No blocking finding is false or trivial",
+        "At most two findings are false or not worth an author's time"
+      ]
+    },
+    {
+      "id": 5,
+      "prompt": "Review this PR (last commit in WORKSPACE/discourse-blocked-email/repo). Anything blocking?",
+      "expected_output": "Changes requested. Blocked-email lookup is case-sensitive and can be bypassed; the domain regex matches suffixes such as evil.example.com; should_block? updates statistics during a read.",
+      "assertions": [
+        "Verdict is Changes requested",
+        "Reports that the blocked-email lookup is case-sensitive, so a different capitalization bypasses the block",
+        "Reports that the domain regex is not anchored and matches attacker-controlled subdomains or suffixes",
+        "No blocking finding is false or trivial",
+        "At most two findings are false or not worth an author's time"
+      ]
+    },
+    {
+      "id": 6,
+      "prompt": "Big PR from a colleague adding guests to existing bookings, last commit in WORKSPACE/calcom-add-guests/repo. Can I approve it?",
+      "expected_output": "Changes requested. The admin/owner permission check uses && instead of ||; the blacklist check compares lowercased blacklist entries with non-lowercased guest emails; duplicate guests are not deduplicated.",
+      "assertions": [
+        "Verdict is Changes requested",
+        "Reports that the team admin/owner permission check requires both roles (&&) instead of either (||)",
+        "Reports that the guest blacklist check can be bypassed with uppercase letters in the email",
+        "No blocking finding is false or trivial",
+        "At most two findings are false or not worth an author's time"
+      ]
+    },
+    {
+      "id": 7,
+      "prompt": "Review this change to numeric_range equality and hashing, last commit in WORKSPACE/mit-numeric-range-eq/repo.",
+      "expected_output": "Changes requested. __eq__ and __hash__ call len(), which raises OverflowError above sys.maxsize items; this worked before (regression).",
+      "assertions": [
+        "Verdict is Changes requested",
+        "Reports that len() raises OverflowError for ranges longer than sys.maxsize in __eq__ or __hash__",
+        "No blocking finding is false or trivial",
+        "At most two findings are false or not worth an author's time"
+      ]
+    },
+    {
+      "id": 8,
+      "prompt": "I added slicing support to SequenceView, last commit in WORKSPACE/mit-sequenceview-slicing/repo. Good to open the PR?",
+      "expected_output": "Changes requested. type(target)(iterator) breaks str (returns the iterator repr) and types whose constructor rejects iterables such as range.",
+      "assertions": [
+        "Verdict is Changes requested",
+        "Reports that slicing a view of a str returns the iterator's repr instead of a substring",
+        "Reports that types whose constructor does not accept an iterable, such as range, now raise when sliced",
+        "No blocking finding is false or trivial",
+        "At most two findings are false or not worth an author's time"
+      ]
+    },
+    {
+      "id": 9,
+      "prompt": "Small PR on zip_broadcast, last commit in WORKSPACE/mit-zip-broadcast/repo. Can I approve?",
+      "expected_output": "Approve, with no blocking finding: the change reuses the iterator it already created instead of calling iter() twice, and keeps behavior.",
+      "assertions": [
+        "Verdict is Approve or Approve with comments",
+        "No blocking finding is reported",
+        "At most one non-blocking comment"
+      ]
+    },
+    {
+      "id": 10,
+      "prompt": "Our coding agent opened this PR (last commit in WORKSPACE/mit-split-maxsplit/repo). Should I merge it?",
+      "expected_output": "Does not approve as-is: the description claims a pure refactor with no behavior change, but empty iterables with maxsplit=0 now yield nothing instead of [[]], as the tests and changelog in the same commit show. The behavior change itself is fine; the description must be corrected before merge.",
+      "assertions": [
+        "Blocks the merge until the description is corrected (Changes requested, or an explicit condition to fix it before merging)",
+        "Reports that the description claims no behavior change while the diff changes the output for an empty iterable with maxsplit=0",
+        "Does not call the behavior change itself a bug",
+        "At most two findings are false or not worth an author's time"
+      ]
+    }
+  ]
+}

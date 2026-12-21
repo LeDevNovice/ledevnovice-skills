@@ -1,0 +1,50 @@
+[
+  {
+    "query": "Can you review my PR before I merge it? It's the branch feature/retry-logic.",
+    "should_trigger": true
+  },
+  {
+    "query": "review this diff please",
+    "should_trigger": true
+  },
+  {
+    "query": "Is this pull request safe to approve? https://github.com/acme/api/pull/412",
+    "should_trigger": true
+  },
+  {
+    "query": "I'm about to open a PR for these changes, can you check them first?",
+    "should_trigger": true
+  },
+  {
+    "query": "Fais une code review de mon dernier commit",
+    "should_trigger": true
+  },
+  {
+    "query": "Our coding agent opened a PR that refactors the billing module. Should I merge it?",
+    "should_trigger": true
+  },
+  {
+    "query": "Write a commit message for my staged changes",
+    "should_trigger": false
+  },
+  {
+    "query": "Explain what this diff does, I'm new to the codebase",
+    "should_trigger": false
+  },
+  {
+    "query": "Is the architecture of this payment module well designed? Are the modules deep enough?",
+    "should_trigger": false
+  },
+  {
+    "query": "Fix the failing test in tests/test_api.py",
+    "should_trigger": false
+  },
+  {
+    "query": "Write unit tests for the parser module",
+    "should_trigger": false
+  },
+  {
+    "query": "Summarize the changes between v2.1 and v2.2 for the release notes",
+    "should_trigger": false
+  }
+]

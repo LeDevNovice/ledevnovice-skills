@@ -1,0 +1,34 @@
+[
+  {
+    "query": "peux-tu relire cette MR avant que je l'approuve ?",
+    "should_trigger": true
+  },
+  {
+    "query": "Check my changes on this branch against main before I push",
+    "should_trigger": true
+  },
+  {
+    "query": "Can this patch be merged as is?",
+    "should_trigger": true
+  },
+  {
+    "query": "Look over the PR my colleague sent and tell me what's wrong with it",
+    "should_trigger": true
+  },
+  {
+    "query": "Refactor this function to be more readable",
+    "should_trigger": false
+  },
+  {
+    "query": "What does git rebase -i do?",
+    "should_trigger": false
+  },
+  {
+    "query": "Set up a GitHub Action that runs our linter on pull requests",
+    "should_trigger": false
+  },
+  {
+    "query": "Debug why this endpoint returns 500 in production",
+    "should_trigger": false
+  }
+]

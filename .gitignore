@@ -1,0 +1,5 @@
+node_modules/
+# Eval run outputs (skill-creator, trigger evals): never committed (ADR-0004)
+*-workspace/
+.DS_Store
+*.log

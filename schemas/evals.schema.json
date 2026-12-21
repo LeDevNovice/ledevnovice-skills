@@ -1,0 +1,33 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/LeDevNovice/ledevnovice-skills/schemas/evals.schema.json",
+  "title": "evals/evals.json",
+  "description": "Output-quality test cases, in the format read by agentskills.io guidance, Anthropic's skill-creator and NVIDIA SkillEvaluator (ADR-0004).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["skill_name", "evals"],
+  "properties": {
+    "skill_name": { "type": "string", "minLength": 1 },
+    "evals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "prompt", "expected_output"],
+        "properties": {
+          "id": { "type": "integer", "minimum": 1 },
+          "prompt": { "type": "string", "minLength": 1 },
+          "expected_output": { "type": "string", "minLength": 1 },
+          "files": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^evals/files/[^\\\\]+$" }
+          },
+          "assertions": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    }
+  }
+}

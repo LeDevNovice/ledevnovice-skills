@@ -1,0 +1,48 @@
+# Weekly drift check (ADR-0007): the same validators at their latest versions,
+# plus link checks. A failure means the ecosystem moved, not that a PR broke main.
+name: drift
+
+on:
+  schedule:
+    - cron: "17 4 * * 1" # Mondays 04:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  latest-validators:
+    name: latest validators
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - run: npm ci
+      - run: npm run verify
+      - name: Install latest validators
+        run: |
+          pip install "git+https://github.com/agentskills/agentskills@main#subdirectory=skills-ref"
+          go install github.com/agent-ecosystem/skill-validator/cmd/skill-validator@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          npm install --global @anthropic-ai/claude-code@latest
+      - name: All validators, latest versions
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tools/external.ts --only skills-ref,skill-validator,claude,gh --require skills-ref,skill-validator,claude,gh
+      - name: Links in skills
+        run: |
+          if ls skills/*/SKILL.md >/dev/null 2>&1; then
+            skill-validator check skills --only=links
+          else
+            echo "no skills yet"
+          fi

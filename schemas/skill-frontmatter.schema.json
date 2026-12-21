@@ -1,0 +1,71 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/LeDevNovice/ledevnovice-skills/schemas/skill-frontmatter.schema.json",
+  "title": "SKILL.md frontmatter (portable profile)",
+  "description": "Agent Skills specification fields only (ADR-0001), plus the house metadata contract (ADR-0004, ADR-0005, ADR-0009). Clients other than Claude Code reject unknown top-level keys, so additionalProperties is false.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "description", "license", "metadata"],
+  "properties": {
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "license": {
+      "type": "string",
+      "minLength": 1
+    },
+    "compatibility": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 500
+    },
+    "allowed-tools": {
+      "type": "string",
+      "minLength": 1
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "status", "category"],
+      "properties": {
+        "version": {
+          "type": "string",
+          "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["experimental", "stable", "deprecated"]
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "library-api-reference",
+            "product-verification",
+            "data-analysis",
+            "business-automation",
+            "scaffolding-templates",
+            "code-quality-review",
+            "ci-cd-deployment",
+            "runbooks",
+            "infrastructure-operations",
+            "design-product",
+            "writing-content",
+            "learning-teaching"
+          ]
+        },
+        "superseded-by": {
+          "type": "string",
+          "pattern": "^(none|[a-z0-9]+(-[a-z0-9]+)*)$"
+        }
+      }
+    }
+  }
+}

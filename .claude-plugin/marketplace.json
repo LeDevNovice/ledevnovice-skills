@@ -1,0 +1,20 @@
+{
+  "$schema": "https://www.schemastore.org/claude-code-marketplace.json",
+  "name": "ledevnovice-skills",
+  "description": "Evaluated, portable Agent Skills by Grégory Saison (@LeDevNovice). Every skill ships its evals and its measured gain over the agent alone.",
+  "owner": {
+    "name": "Grégory Saison",
+    "url": "https://github.com/LeDevNovice"
+  },
+  "plugins": [
+    {
+      "name": "code-craft",
+      "description": "Code review and software design skills",
+      "source": "./",
+      "strict": false,
+      "skills": [
+        "./skills/reviewing-code-changes"
+      ]
+    }
+  ]
+}

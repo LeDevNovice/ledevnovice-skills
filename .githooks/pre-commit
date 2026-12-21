@@ -1,0 +1,8 @@
+#!/bin/sh
+# Commit gate (ADR-0007): the same checks as CI's "check" job, minus the slow ones.
+# Runs for every commit, whichever agent or editor produced it.
+set -e
+node tools/check.ts
+node tools/catalog.ts --check
+# Third-party validators run when installed; CI requires them.
+node tools/external.ts --only skills-ref,skill-validator

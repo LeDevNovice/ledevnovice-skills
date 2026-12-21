@@ -1,0 +1,65 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/LeDevNovice/ledevnovice-skills/schemas/benchmark.schema.json",
+  "title": "evals/benchmark.json",
+  "description": "Committed summary of the latest with/without-skill benchmark, with provenance (ADR-0004). Produced by tools/record-benchmark.ts from a workspace benchmark.json.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["recorded", "run_summary"],
+  "definitions": {
+    "stat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mean"],
+      "properties": {
+        "mean": { "type": "number" },
+        "stddev": { "type": "number", "minimum": 0 }
+      }
+    },
+    "config": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["pass_rate"],
+      "properties": {
+        "pass_rate": { "$ref": "#/definitions/stat" },
+        "time_seconds": { "$ref": "#/definitions/stat" },
+        "tokens": { "$ref": "#/definitions/stat" }
+      }
+    }
+  },
+  "properties": {
+    "recorded": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["date", "skill_version", "model", "baseline", "runs_per_eval", "eval_count"],
+      "properties": {
+        "date": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "skill_version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
+        "model": { "type": "string", "minLength": 1 },
+        "agent": { "type": "string", "minLength": 1 },
+        "baseline": { "type": "string", "enum": ["without_skill", "old_skill"] },
+        "runs_per_eval": { "type": "integer", "minimum": 1 },
+        "eval_count": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "run_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["with_skill", "baseline", "delta"],
+      "properties": {
+        "with_skill": { "$ref": "#/definitions/config" },
+        "baseline": { "$ref": "#/definitions/config" },
+        "delta": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["pass_rate"],
+          "properties": {
+            "pass_rate": { "type": "number" },
+            "time_seconds": { "type": "number" },
+            "tokens": { "type": "number" }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,116 @@
+# Required checks on main (docs/github-setup.md). Every third-party tool is pinned:
+# actions by commit sha, CLIs by version or commit (ADR-0006, ADR-0007).
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SKILLS_REF_SHA: 83021e2be457a9b6679148719c1f6074f0ad975e
+  SKILL_VALIDATOR_VERSION: v1.8.0
+  CLAUDE_CODE_VERSION: 2.1.353
+  SKILLSPECTOR_SHA: c41a67a6e4a1832d0af964e4880f3f930863f602
+  GITLEAKS_VERSION: 8.30.1
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # SKL-017 compares versions with the base branch
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - name: House rules (SPEC, SKL, REPO)
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            node tools/check.ts --format github --base "origin/${{ github.base_ref }}"
+          else
+            node tools/check.ts --format github
+          fi
+      - run: npm run catalog:check
+
+  spec:
+    name: spec
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - run: npm ci
+      - name: Install skills-ref and skill-validator
+        run: |
+          pip install "git+https://github.com/agentskills/agentskills@${SKILLS_REF_SHA}#subdirectory=skills-ref"
+          go install "github.com/agent-ecosystem/skill-validator/cmd/skill-validator@${SKILL_VALIDATOR_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: EXT-001 and EXT-002
+        run: node tools/external.ts --only skills-ref,skill-validator --require skills-ref,skill-validator
+
+  marketplace:
+    name: marketplace
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm install --global "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+      - name: EXT-003 and EXT-004
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh --version
+          node tools/external.ts --only claude,gh --require claude,gh
+
+  security:
+    name: security
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # gitleaks scans the whole history
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: npm ci
+      - name: Secrets (gitleaks, checksum-verified binary)
+        run: |
+          curl -sSfL -o gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tgz" | sha256sum --check
+          tar -xzf gitleaks.tgz gitleaks
+          ./gitleaks git --redact --exit-code 1 .
+      - name: EXT-005 (SkillSpector, static, no LLM)
+        run: |
+          uv venv /tmp/skillspector
+          VIRTUAL_ENV=/tmp/skillspector uv pip install "git+https://github.com/NVIDIA/SkillSpector@${SKILLSPECTOR_SHA}"
+          PATH="/tmp/skillspector/bin:$PATH" node tools/external.ts --only skillspector --require skillspector

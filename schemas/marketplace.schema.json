@@ -1,0 +1,61 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/LeDevNovice/ledevnovice-skills/schemas/marketplace.schema.json",
+  "title": ".claude-plugin/marketplace.json (house profile)",
+  "description": "The subset of the Claude Code marketplace format this repository allows (ADR-0002, ADR-0006): local bundles of skills from ./skills, and external plugins pinned to a commit. `claude plugin validate .` checks the full format in CI.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "description", "owner", "plugins"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+    "description": { "type": "string", "minLength": 1 },
+    "owner": {
+      "type": "object",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "email": { "type": "string" },
+        "url": { "type": "string" }
+      }
+    },
+    "plugins": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "description", "source"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" },
+          "description": { "type": "string", "minLength": 1 },
+          "source": {
+            "oneOf": [
+              { "type": "string", "const": "./" },
+              {
+                "type": "object",
+                "required": ["source", "sha"],
+                "properties": {
+                  "source": { "type": "string", "enum": ["github", "url", "git-subdir"] },
+                  "repo": { "type": "string" },
+                  "url": { "type": "string" },
+                  "path": { "type": "string" },
+                  "ref": { "type": "string" },
+                  "sha": { "type": "string", "pattern": "^[0-9a-f]{40}$" }
+                }
+              }
+            ]
+          },
+          "strict": { "type": "boolean" },
+          "skills": {
+            "type": "array",
+            "items": { "type": "string", "pattern": "^\\./skills/[a-z0-9]+(-[a-z0-9]+)*$" }
+          },
+          "category": { "type": "string" },
+          "tags": { "type": "array", "items": { "type": "string" } },
+          "license": { "type": "string" },
+          "homepage": { "type": "string" },
+          "repository": { "type": "string" }
+        }
+      }
+    }
+  }
+}

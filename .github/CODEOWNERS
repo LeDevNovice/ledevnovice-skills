@@ -1,0 +1,12 @@
+# Everything is reviewed by the owner; rule files are listed explicitly so a
+# future co-maintainer cannot change a rule without the owner (ADR-0007).
+*                      @LeDevNovice
+/schemas/              @LeDevNovice
+/tools/                @LeDevNovice
+/tests/                @LeDevNovice
+/template/             @LeDevNovice
+/docs/authoring.md     @LeDevNovice
+/docs/adr/             @LeDevNovice
+/.claude/              @LeDevNovice
+/.github/              @LeDevNovice
+/.githooks/            @LeDevNovice

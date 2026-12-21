@@ -1,0 +1,16 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/LeDevNovice/ledevnovice-skills/schemas/trigger-queries.schema.json",
+  "title": "evals/train_queries.json and evals/validation_queries.json",
+  "description": "Trigger eval queries labelled with whether the skill should activate (agentskills.io, Optimizing skill descriptions).",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["query", "should_trigger"],
+    "properties": {
+      "query": { "type": "string", "minLength": 1 },
+      "should_trigger": { "type": "boolean" }
+    }
+  }
+}
