@@ -17,7 +17,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
-  CONFIGS, buildReport, caseDirOf, gradeArgs, gradePrompt, installSkill, parseGrade, planRuns, prepareCase,
+  CONFIGS, buildReport, caseDirOf, setupProblem, gradeArgs, gradePrompt, installSkill, parseGrade, planRuns, prepareCase,
   readSavedRuns, reportMarkdown, reviewArgs, reviewPrompt, runClaude, runFile, saveJson, scoreGrade, shuffle, toSavedRun,
   type Config, type EvalCase, type ReviewSetup, type StreamSummary,
 } from "./lib/eval-runner.ts";
@@ -131,10 +131,12 @@ async function review(): Promise<boolean> {
       const started = Date.now();
       claudeCalls++;
       const s = await runClaude({
-        command: values.claude, leadingArgs: values["claude-arg"], args: reviewArgs(item.config, setup),
+        command: values.claude, leadingArgs: values["claude-arg"], args: reviewArgs(item.config, setup, join(run.root, "cases")),
         prompt: reviewPrompt(e, item.config, join(run.root, "cases"), setup), cwd: run.root, timeoutMs,
       });
       checkLimits(s);
+      const problem = setupProblem(s);
+      if (problem) fail(`eval ${item.evalId} ${item.config} #${item.run}: ${problem}. Nothing saved; this is a setup problem, not a result.`, 1);
       if (s.isError || !s.text.trim()) {
         console.error(`✗ eval ${item.evalId} ${item.config} #${item.run}: ${s.errorText || s.stderr.trim().slice(0, 300) || "empty reply"}`);
         if (++failures >= 2) fail("two failed runs in a row: fix the cause above, then run the command again", 1);
@@ -174,10 +176,12 @@ async function grade(): Promise<boolean> {
     try {
       claudeCalls++;
       const s = await runClaude({
-        command: values.claude, leadingArgs: values["claude-arg"], args: gradeArgs(values.model),
+        command: values.claude, leadingArgs: values["claude-arg"], args: gradeArgs(values.model, join(run.root, "cases")),
         prompt: gradePrompt(e, join(run.root, "cases"), labelled), cwd: run.root, timeoutMs,
       });
       checkLimits(s);
+      const problem = setupProblem(s);
+      if (problem) fail(`eval ${e.id} grader: ${problem}. Nothing saved.`, 1);
       const g = s.isError ? undefined : parseGrade(s);
       if (!g) fail(`eval ${e.id}: the grader returned no usable grade: ${s.errorText || s.text.slice(0, 300)}`, 1);
       saveJson(gradePath, { mapping, grade: g, model: s.model, tokens: s.tokens, date: new Date().toISOString() });
@@ -199,7 +203,10 @@ function report(): void {
   });
   const graded = new Set(scored.map((r) => r.evalId)).size;
   if (graded === 0) fail("no graded eval yet: run the review and grade stages first", 1);
-  const r = buildReport(scored);
+  const gradedIds = new Set(scored.map((x) => x.evalId));
+  const tokens: Partial<Record<Config, number[]>> = {};
+  for (const id of gradedIds) for (const saved of readSavedRuns(iterationDir, id)) if (saved.tokens) (tokens[saved.config] ??= []).push(saved.tokens);
+  const r = buildReport(scored, tokens);
   saveJson(join(iterationDir, "benchmark.json"), r);
   const md = reportMarkdown(r, skillName, values.model);
   writeFileSync(join(iterationDir, "summary.md"), md);

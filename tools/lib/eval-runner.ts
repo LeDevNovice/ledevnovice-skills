@@ -8,7 +8,7 @@
  * case's expected output and assertions (ADR-0004).
  */
 import { spawn } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -45,6 +45,8 @@ export interface StreamSummary {
   costUsd?: number | undefined;
   tokens?: number | undefined;
   turns?: number | undefined;
+  /** Tool calls the permission system refused: tool name and a short input. */
+  denials: { tool: string; input: string }[];
 }
 
 export interface SavedRun extends RunPlanItem {
@@ -85,7 +87,7 @@ function utilizationOf(value: unknown): number | undefined {
 }
 
 export function summarizeEvalStream(lines: string[]): StreamSummary {
-  const summary: StreamSummary = { text: "", isError: false, limitHit: false, loadedSkills: [], invokedSkills: [] };
+  const summary: StreamSummary = { text: "", isError: false, limitHit: false, loadedSkills: [], invokedSkills: [], denials: [] };
   for (const line of lines) {
     let event: Record<string, any>;
     try {
@@ -116,6 +118,10 @@ export function summarizeEvalStream(lines: string[]): StreamSummary {
       summary.isError = event["is_error"] === true;
       summary.costUsd = typeof event["total_cost_usd"] === "number" ? event["total_cost_usd"] : undefined;
       summary.turns = typeof event["num_turns"] === "number" ? event["num_turns"] : undefined;
+      for (const d of (Array.isArray(event["permission_denials"]) ? event["permission_denials"] : []) as Record<string, any>[]) {
+        const input = d["tool_input"] ?? {};
+        summary.denials.push({ tool: String(d["tool_name"] ?? "?"), input: String(input["command"] ?? input["file_path"] ?? input["path"] ?? input["pattern"] ?? "").slice(0, 160) });
+      }
       const usage = Object.values((event["modelUsage"] ?? {}) as Record<string, Record<string, number>>);
       if (usage.length > 0) {
         summary.tokens = usage.reduce((sum, u) => sum + (u["inputTokens"] ?? 0) + (u["outputTokens"] ?? 0) + (u["cacheReadInputTokens"] ?? 0) + (u["cacheCreationInputTokens"] ?? 0), 0);
@@ -176,9 +182,25 @@ export function runClaude(call: ClaudeCall): Promise<StreamSummary & { exitCode:
   });
 }
 
+const EXPECTED_DENIAL = /^(pip3?|python3? -m pip|py -m pip|npm install|curl|wget|git push)\b/;
+
+/**
+ * Why a run cannot count, or undefined. Refused reads or git commands mean the
+ * agent never saw the change: its reply measures the setup, not the skill.
+ */
+export function setupProblem(s: StreamSummary): string | undefined {
+  const blocking = s.denials.filter((d) => ["Read", "Grep", "Glob"].includes(d.tool) || (d.tool === "Bash" && !EXPECTED_DENIAL.test(d.input.trim())));
+  if (blocking.length > 0) return `the agent was refused ${blocking.length} read(s): ${blocking.slice(0, 3).map((d) => `${d.tool} ${d.input}`).join(" | ")}`;
+  if (/\bI (couldn'?t|could not|can'?t|cannot|was unable to)\b[^.\n]{0,120}\b(denied|refused|blocked)\b|"don't ask" mode/i.test(s.text)) return "the reply says its tools were refused";
+  return undefined;
+}
+
 /** A throwaway copy of the case, so no run sees another run's scratch files. */
 export function prepareCase(workspace: string, caseDir: string | undefined): { root: string; cleanUp: () => void } {
-  const root = mkdtempSync(join(tmpdir(), "eval-run-"));
+  // The real, long path: on Windows tmpdir() can be an 8.3 short name
+  // (C:\Users\SAISON~1\...), which Claude Code does not match with its working
+  // folder, so it would refuse every read in a non-interactive run.
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "eval-run-")));
   if (caseDir) cpSync(join(workspace, caseDir), join(root, "cases", caseDir), { recursive: true });
   return {
     root,
@@ -215,15 +237,16 @@ ${exec}
 
 const DENIED = ["WebFetch", "WebSearch", "Bash(pip *)", "Bash(pip3 *)", "Bash(python -m pip *)", "Bash(python3 -m pip *)", "Bash(py -m pip *)", "Bash(npm install *)", "Bash(curl *)", "Bash(wget *)", "Bash(git push *)"];
 
-export function reviewArgs(config: Config, setup: ReviewSetup): string[] {
+export function reviewArgs(config: Config, setup: ReviewSetup, casesRoot: string): string[] {
   const tools = ["Read", "Grep", "Glob", "Bash", ...(setup.allowExec ? ["Write", "Edit"] : []), ...(config === "with_skill" ? ["Skill"] : [])];
-  const allowed = ["Bash(git *)", ...(setup.allowExec ? ["Bash(python *)", "Bash(python3 *)", "Bash(py *)", "Bash(pytest *)", "Write", "Edit"] : [])];
+  const allowed = ["Read", "Grep", "Glob", "Bash(git *)", "Bash(cd *)", "Bash(ls *)", ...(setup.allowExec ? ["Bash(python *)", "Bash(python3 *)", "Bash(py *)", "Bash(pytest *)", "Write", "Edit"] : [])];
   return [
     "-p",
     "--output-format", "stream-json", "--verbose",
     "--model", setup.model,
     "--no-session-persistence",
     "--permission-mode", "dontAsk",
+    "--add-dir", casesRoot,
     "--tools", tools.join(","),
     "--allowedTools", ...allowed,
     "--disallowedTools", ...DENIED,
@@ -368,15 +391,16 @@ The replies:
 ${replies}`;
 }
 
-export function gradeArgs(model: string): string[] {
+export function gradeArgs(model: string, casesRoot: string): string[] {
   return [
     "-p",
     "--output-format", "stream-json", "--verbose",
     "--model", model,
     "--no-session-persistence",
     "--permission-mode", "dontAsk",
+    "--add-dir", casesRoot,
     "--tools", "Read,Grep,Glob,Bash",
-    "--allowedTools", "Bash(git *)",
+    "--allowedTools", "Read", "Grep", "Glob", "Bash(git *)", "Bash(cd *)", "Bash(ls *)",
     "--disallowedTools", ...DENIED,
     "--disable-slash-commands",
     "--json-schema", JSON.stringify(GRADE_SCHEMA),
@@ -460,11 +484,11 @@ export interface Report {
     without_skill: { pass_rate: { mean: number; stddev: number } };
     delta: { pass_rate: number };
   };
-  details: Record<Config, { runs: number; precision: number | null; recall: number | null; invalid: number; blocking_invalid: number; findings_per_reply: number; usefulness: number; skill_used: number }>;
+  details: Record<Config, { runs: number; precision: number | null; recall: number | null; invalid: number; blocking_invalid: number; findings_per_reply: number; usefulness: number; skill_used: number; tokens_per_reply: number | null }>;
   cases: number;
 }
 
-export function buildReport(scored: ScoredRun[]): Report {
+export function buildReport(scored: ScoredRun[], tokens: Partial<Record<Config, number[]>> = {}): Report {
   const details = {} as Report["details"];
   const passRates = {} as Record<Config, { mean: number; stddev: number }>;
   for (const config of CONFIGS) {
@@ -482,6 +506,7 @@ export function buildReport(scored: ScoredRun[]): Report {
       findings_per_reply: rows.length ? Number((findings / rows.length).toFixed(2)) : 0,
       usefulness: stat(rows.map((r) => r.usefulness)).mean,
       skill_used: rows.filter((r) => r.skillUsed).length,
+      tokens_per_reply: tokens[config]?.length ? Math.round(stat(tokens[config]!).mean) : null,
     };
   }
   return {
@@ -513,6 +538,7 @@ ${report.cases} cases, model ${model}, ${w.runs} runs with the skill and ${wo.ru
 | Findings per reply | ${w.findings_per_reply} | ${wo.findings_per_reply} |
 | Usefulness (1 to 5) | ${w.usefulness} | ${wo.usefulness} |
 | Runs that used the skill | ${w.skill_used} / ${w.runs} | ${wo.skill_used} / ${wo.runs} |
+| Tokens per reply | ${w.tokens_per_reply ?? "n/a"} | ${wo.tokens_per_reply ?? "n/a"} |
 
 Delta in assertion pass rate: ${(report.run_summary.delta.pass_rate * 100).toFixed(1)} points.
 `;
