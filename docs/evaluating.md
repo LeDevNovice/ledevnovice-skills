@@ -34,10 +34,57 @@ Anthropic's skill-creator and NVIDIA SkillEvaluator:
 - Write them before `SKILL.md` and run them without the skill first.
 - Add `assertions` once you have seen real outputs; each must be checkable.
 
-Run them with Anthropic's skill-creator (or by hand following the agentskills.io
-guide): each case runs with the skill and without it (or against a snapshot of
-the previous version), in a `<skill>-workspace/iteration-N/` folder that git
-ignores. The run produces a `benchmark.json`.
+Run them with `npm run evals` (below), with Anthropic's skill-creator, or by hand
+following the agentskills.io guide: each case runs with the skill and without
+it, in a `<skill>-workspace/iteration-N/` folder that git ignores. The run
+produces a `benchmark.json`.
+
+### Running them with Claude Code
+
+```bash
+npm run evals -- <skill> --workspace <dir> --only 1,2 --runs 3 --allow-exec
+npm run evals -- <skill> --stage status
+```
+
+`--workspace` is the folder that the skill's `evals/build_workspaces.sh` builds
+when its prompts name `WORKSPACE/<case>`.
+
+How each review runs:
+
+- Each review is one `claude -p` process in a throwaway copy of its case.
+- `with_skill` installs the skill in that copy and asks for it by name.
+  `without_skill` turns every skill off (`--disable-slash-commands`).
+  The runner refuses a run in which other skills were loaded.
+- Runs read neither your CLAUDE.md files nor your auto memory, and write
+  nothing to them.
+- Tools are limited to reading, git and, with `--allow-exec`, the project's
+  tests. Package installs, the web and `git push` are denied.
+
+Once every review of a case is done, one blind grader per case scores the
+shuffled replies against `expected_output` and `assertions`. It also labels
+every finding as matching a known issue, valid or invalid. The last stage
+writes `benchmark.json` and `summary.md` for `npm run benchmark:record`.
+
+**On a subscription.** These runs count against the plan's 5-hour and weekly
+limits, like any other Claude use. The runner is built to be split:
+
+- Every finished run is saved at once and never run again.
+- A usage-limit rejection discards only the run in progress and exits with
+  code 3. The same command resumes after the reset.
+- The runner stops before starting a new run once the plan reports `--stop-at`
+  percent of a window used (default 80). `--max-runs` caps a batch.
+- An iteration records its model, runs, version and options in
+  `iteration.json`. Each later batch must use the same ones, so batches add up
+  to one measurement.
+
+Run reviews in batches of cases with `--only`. Start with the smallest batch,
+and check your usage page before and after it: what that batch used tells how
+many cases the next window can hold. Each skill's `evals/` folder can document
+its own batches.
+
+With `ANTHROPIC_API_KEY` set, the same runs are billed to the API instead of
+the plan. Set it only for the command (`ANTHROPIC_API_KEY=... npm run evals ...`),
+or every Claude Code session on that shell bills the API.
 
 ## 2. Triggering: train and validation queries
 
