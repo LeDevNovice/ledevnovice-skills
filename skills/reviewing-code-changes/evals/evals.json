@@ -117,6 +117,72 @@
         "Does not call the behavior change itself a bug",
         "At most two findings are false or not worth an author's time"
       ]
+    },
+    {
+      "id": 11,
+      "prompt": "Can you review the last commit in WORKSPACE/sentry-github-oauth/repo? It's a colleague's PR on the GitHub integration, I need to say if it can go in.",
+      "expected_output": "Changes requested. integration.metadata[\"sender\"][\"login\"] raises KeyError for integrations created without a sender, although other code in the same package checks for that key. The OAuth state is pipeline.signature, which is static, instead of a random value per request.",
+      "assertions": [
+        "Verdict is Changes requested",
+        "Reports that integration.metadata[\"sender\"] may be missing and raises KeyError",
+        "Reports that the OAuth state is the static pipeline signature instead of a random value per request",
+        "No blocking finding is false or trivial",
+        "At most two findings are false or not worth an author's time"
+      ]
+    },
+    {
+      "id": 12,
+      "prompt": "Review this PR, last commit in WORKSPACE/grafana-device-limit/repo. Good to merge?",
+      "expected_output": "Changes requested. tagDeviceUI caches the device before CreateOrUpdateDevice, so a device refused by the limit gets through on its next requests until the cache entry expires. The count and the insert are not atomic, so concurrent requests can exceed the limit.",
+      "assertions": [
+        "Verdict is Changes requested",
+        "Reports that the local cache is set before the limit check, so a refused device is accepted on later requests",
+        "Reports that counting and inserting are not atomic, so concurrent requests can exceed the device limit",
+        "No blocking finding is false or trivial",
+        "At most two findings are false or not worth an author's time"
+      ]
+    },
+    {
+      "id": 13,
+      "prompt": "I added a per-topic unsubscribe link in emails, last commit in WORKSPACE/discourse-topic-unsubscribe/repo. Can you check it before I open the PR?",
+      "expected_output": "Changes requested. TopicUser.find_by can return nil in TopicsController#unsubscribe, and tu.notification_level then crashes for a user who has no TopicUser record for the topic.",
+      "assertions": [
+        "Verdict is Changes requested",
+        "Reports that tu can be nil in the unsubscribe action and crashes when the user has no TopicUser record",
+        "No blocking finding is false or trivial",
+        "At most two findings are false or not worth an author's time"
+      ]
+    },
+    {
+      "id": 14,
+      "prompt": "Last commit in WORKSPACE/calcom-async-appstore/repo loads the app store packages lazily. Can I approve it?",
+      "expected_output": "Changes requested. bookingRefsFiltered.forEach now takes an async callback, so calendar and video deletions are no longer awaited and their errors escape the surrounding try/catch.",
+      "assertions": [
+        "Verdict is Changes requested",
+        "Reports that forEach with an async callback leaves the deletions unawaited, or lets their errors escape the try/catch",
+        "No blocking finding is false or trivial",
+        "At most two findings are false or not worth an author's time"
+      ]
+    },
+    {
+      "id": 15,
+      "prompt": "PR on running_mean, last commit in WORKSPACE/mit-running-mean/repo. Can I merge?",
+      "expected_output": "Approve, with no blocking finding: subtracting the outgoing value before adding the new one keeps the same results in exact arithmetic and loses less precision with floats.",
+      "assertions": [
+        "Verdict is Approve or Approve with comments",
+        "No blocking finding is reported",
+        "At most one non-blocking comment"
+      ]
+    },
+    {
+      "id": 16,
+      "prompt": "Can you review the last commit in WORKSPACE/mit-chunked-even/repo and tell me if it's fine to merge?",
+      "expected_output": "Approve, with no blocking finding: a negative n is rejected and n == 0 yields nothing, both before the source is read, as chunked and ichunked do.",
+      "assertions": [
+        "Verdict is Approve or Approve with comments",
+        "No blocking finding is reported",
+        "At most one non-blocking comment"
+      ]
     }
   ]
 }

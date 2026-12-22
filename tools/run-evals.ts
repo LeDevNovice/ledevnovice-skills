@@ -188,6 +188,7 @@ function completeCase(ws: string, e: EvalCase): void {
   const repo = repoPathOf(e.prompt);
   if (!repo || completed.has(repo)) return;
   completed.add(repo);
+  if (!existsSync(join(ws, repo))) fail(`eval ${e.id}: ${join(ws, repo)} does not exist. Build this case first.`);
   try {
     const n = completeClone(join(ws, repo));
     if (n > 0) console.log(`  eval ${e.id}: downloaded ${n} missing files`);
