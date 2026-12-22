@@ -23,7 +23,8 @@
       "properties": {
         "pass_rate": { "$ref": "#/definitions/stat" },
         "time_seconds": { "$ref": "#/definitions/stat" },
-        "tokens": { "$ref": "#/definitions/stat" }
+        "tokens": { "$ref": "#/definitions/stat" },
+        "precision": { "type": "number", "minimum": 0, "maximum": 1 }
       }
     }
   },
@@ -37,6 +38,8 @@
         "skill_version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
         "model": { "type": "string", "minLength": 1 },
         "agent": { "type": "string", "minLength": 1 },
+        "agent_version": { "type": "string", "minLength": 1 },
+        "effort": { "type": "string", "minLength": 1 },
         "baseline": { "type": "string", "enum": ["without_skill", "old_skill"] },
         "runs_per_eval": { "type": "integer", "minimum": 1 },
         "eval_count": { "type": "integer", "minimum": 1 }

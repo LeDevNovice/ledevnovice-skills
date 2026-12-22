@@ -1,6 +1,6 @@
 # 0004. Every skill ships its evals; stable skills ship their measured gain
 
-- Status: accepted
+- Status: accepted, amended by 0010
 - Date: 2026-12-21
 
 ## Context

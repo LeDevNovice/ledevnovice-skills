@@ -4,7 +4,11 @@
  * committed evals/benchmark.json of a skill, with provenance (ADR-0004).
  *
  *   npm run benchmark:record -- <skill> <path/to/workspace/iteration-N/benchmark.json> \
- *     --model <model-id> --runs <runs-per-eval> [--agent claude-code] [--date YYYY-MM-DD]
+ *     [--model <model-id>] [--runs <runs-per-eval>] [--agent claude-code] [--date YYYY-MM-DD]
+ *
+ * A benchmark written by `npm run evals` says what it measured (model, Claude Code
+ * version, effort, runs, skill version): those values are used, and a --model that
+ * contradicts them is refused. Any other benchmark needs --model and --runs.
  *
  * The baseline is "without_skill" for a new skill and "old_skill" when the run compared
  * against a snapshot of the previous version. The tool refuses a benchmark whose delta
@@ -13,12 +17,15 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import type { Measured } from "./lib/eval-runner.ts";
 import { validateAgainst } from "./lib/schemas.ts";
 import { loadSkill, metadataOf } from "./lib/skill.ts";
 
 interface Stat { mean: number; stddev?: number }
-interface Config { pass_rate: Stat; time_seconds?: Stat; tokens?: Stat }
+interface Config { pass_rate: Stat; time_seconds?: Stat; tokens?: Stat; precision?: number }
 interface Workspace {
+  cases?: number;
+  measured?: Partial<Measured>;
   run_summary: { with_skill: Config; without_skill?: Config; old_skill?: Config; delta: { pass_rate: number; time_seconds?: number; tokens?: number } };
 }
 
@@ -55,9 +62,13 @@ if (isMain) {
     },
   });
   const [name, source] = positionals;
-  if (!name || !source) fail("usage: npm run benchmark:record -- <skill> <workspace benchmark.json> --model <id> --runs <n>");
-  if (!values.model) fail("--model is required: a benchmark without its model is not evidence");
-  const runs = Number(values.runs);
+  if (!name || !source) fail("usage: npm run benchmark:record -- <skill> <workspace benchmark.json> [--model <id>] [--runs <n>]");
+  const workspace = JSON.parse(readFileSync(resolve(source), "utf8")) as Workspace;
+  const measured = workspace.measured ?? {};
+  if (values.model && measured.model && values.model !== measured.model) fail(`--model ${values.model} contradicts the runs, which used ${measured.model}`);
+  const model = measured.model ?? values.model;
+  if (!model) fail("--model is required: a benchmark without its model is not evidence");
+  const runs = measured.runs_per_eval ?? Number(values.runs);
   if (!Number.isInteger(runs) || runs < 1) fail("--runs must be the number of runs per eval (integer >= 1)");
 
   const root = resolve(values.root);
@@ -68,14 +79,16 @@ if (isMain) {
   if (!version) fail(`skills/${name} has no metadata.version`);
   const evals = JSON.parse(readFileSync(join(skillDir, "evals", "evals.json"), "utf8")) as { evals: unknown[] };
 
-  const workspace = JSON.parse(readFileSync(resolve(source), "utf8")) as Workspace;
+  if (workspace.cases !== undefined && workspace.cases < evals.evals.length) fail(`only ${workspace.cases} of ${evals.evals.length} evals are graded: finish the others first`);
   let committed: unknown;
   try {
     committed = toCommitted(workspace, {
     date: values.date,
-    skill_version: version,
-    model: values.model,
+    skill_version: measured.skill_version ?? version,
+    model,
     agent: values.agent,
+    ...(measured.agent_version ? { agent_version: measured.agent_version } : {}),
+    ...(measured.effort ? { effort: measured.effort } : {}),
     runs_per_eval: runs,
     eval_count: evals.evals.length,
     });

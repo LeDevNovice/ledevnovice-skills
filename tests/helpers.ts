@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { updateReadme } from "../tools/lib/catalog.ts";
@@ -32,6 +32,14 @@ export function makeRepo(): string {
 export function writeFile(root: string, path: string, content: string): void {
   mkdirSync(dirname(join(root, path)), { recursive: true });
   writeFileSync(join(root, path), content);
+}
+
+/**
+ * A link to a directory. "junction" only matters on Windows, where it needs neither
+ * administrator rights nor Developer Mode, unlike a symlink; lstat reports both as links.
+ */
+export function linkDirectory(target: string, path: string): void {
+  symlinkSync(target, path, "junction");
 }
 
 export function writeJson(root: string, path: string, value: unknown): void {
