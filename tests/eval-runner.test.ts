@@ -102,6 +102,7 @@ test("evals: the plan covers each case, config and run once; case folders come f
   assert.equal(caseDirOf("no workspace here"), undefined);
   assert.equal(repoPathOf("last commit in WORKSPACE/grafana-webassets/repo. Review it"), "grafana-webassets/repo");
   assert.equal(repoPathOf("Repo at WORKSPACE/keycloak-group-npe/repo, last commit."), "keycloak-group-npe/repo");
+  assert.equal(repoPathOf("the last commit in WORKSPACE/a-case/repo? It is a PR"), "a-case/repo");
   assert.deepEqual(shuffle([1, 2, 3, 4, 5], 7), shuffle([1, 2, 3, 4, 5], 7), "the blind order can be repeated");
 });
 
@@ -360,4 +361,12 @@ test("evals CLI: one sentence replaces the skill, against the reviews already wr
   assert.equal(evals(s, ["--iteration", "2", "--note", "Another."]).status, 2, "one iteration, one sentence");
   assert.equal(evals(s, ["--iteration", "3", "--reuse-skill-runs", "9"]).status, 2);
   assert.equal(evals(s, ["--iteration", "4", "--reuse-skill-runs", "1", "--allow-exec"]).status, 2, "other options");
+});
+
+test("evals CLI: a case that was not built stops the run before Claude is called", () => {
+  const s = setup();
+  const r = evals(s, ["--workspace", mkdtempSync(join(tmpdir(), "eval-empty-"))]);
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /does not exist\. Build this case first/);
+  assert.equal(existsSync(s.state), false);
 });

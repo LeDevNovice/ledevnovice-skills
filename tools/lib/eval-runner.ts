@@ -90,7 +90,7 @@ export function caseDirOf(prompt: string): string | undefined {
  * into another directory, and nobody answers in a non-interactive run.
  */
 export function repoPathOf(prompt: string): string | undefined {
-  return /WORKSPACE\/([^\s"'`,;)]+)/.exec(prompt)?.[1]?.replace(/[.:]+$/, "");
+  return /WORKSPACE\/([^\s"'`,;)]+)/.exec(prompt)?.[1]?.replace(/[.:?!]+$/, "");
 }
 
 const LIMIT_TEXT = /(hit your (session|weekly|opus|sonnet|fable) limit|usage limit|out of (extra )?usage|limit reached|resets? \d)/i;
@@ -192,6 +192,8 @@ export function runClaude(call: ClaudeCall): Promise<StreamSummary & { exitCode:
     child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString("utf8")));
     child.on("error", (err: NodeJS.ErrnoException) => {
       clearTimeout(timer);
+      // Node also reports ENOENT for the command when only the working folder is missing.
+      if (!existsSync(call.cwd)) return reject(new Error(`the working folder ${call.cwd} does not exist`));
       if (process.platform === "win32" && ["ENOENT", "EINVAL", "EFTYPE"].includes(err.code ?? "")) {
         return reject(new Error(`cannot start "${call.command}" (${err.code}). On Windows, install Claude Code with the native installer or set TRIGGERS_CLAUDE_BIN to the full path of claude.exe`));
       }
