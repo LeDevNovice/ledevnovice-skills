@@ -46,6 +46,7 @@ const personal = (process.env.FAKE_PERSONAL_SKILLS ?? "").split(",").filter(Bool
 const skills = args.includes("--disable-slash-commands") ? [] : [...personal, ...addDirs.flatMap((d) => (existsSync(d) ? readdirSync(d) : []))];
 out({ type: "system", subtype: "init", model: process.env.FAKE_MODEL ?? "fake-model", claude_code_version: "9.9.9", skills });
 if (process.env.FAKE_LOG) writeFileSync(process.env.FAKE_LOG, JSON.stringify(args) + "\n", { flag: "a" });
+if (process.env.FAKE_PROMPTS && prompt.includes("Environment notes")) writeFileSync(process.env.FAKE_PROMPTS, JSON.stringify(prompt) + "\n", { flag: "a" });
 if (Number(process.env.FAKE_LIMIT_AT) === n) {
   out({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: 1900000000 } });
   out({ type: "result", subtype: "success", is_error: true, api_error_status: 429, result: "You've hit your session limit · resets 3:45pm" });
@@ -337,4 +338,26 @@ test("evals CLI: the raw events of every call are kept", () => {
   const s = setup();
   assert.equal(evals(s, ["--only", "1"]).status, 0);
   assert.equal(readdirSync(join(iteration(s.root), "streams")).length, 3);
+});
+
+test("evals CLI: one sentence replaces the skill, against the reviews already written with it", () => {
+  const s = setup();
+  assert.equal(evals(s, []).status, 0);
+  const before = calls(s);
+  const prompts = join(s.root, "prompts.log");
+  const options = ["--iteration", "2", "--reuse-skill-runs", "1", "--note", "Check each finding."];
+  const r = evals(s, options, { FAKE_PROMPTS: prompts });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(calls(s) - before, 6, "three reviews and three gradings, no new run with the skill");
+  assert.match(r.stdout, /One sentence, no skill/);
+  assert.doesNotMatch(r.stdout, /benchmark:record/);
+  const sent = readFileSync(prompts, "utf8").trim().split("\n").map((l) => JSON.parse(l) as string);
+  assert.equal(sent.length, 3);
+  assert.ok(sent.every((p) => p.includes("please\n\nCheck each finding.\n\nEnvironment notes")));
+  const dir = join(s.root, "reviewing-things-workspace", "iteration-2");
+  const record = node(["tools/record-benchmark.ts", "reviewing-things", join(dir, "benchmark.json"), "--root", s.root]);
+  assert.match(record.stderr, /replaced the skill with a sentence/);
+  assert.equal(evals(s, ["--iteration", "2", "--note", "Another."]).status, 2, "one iteration, one sentence");
+  assert.equal(evals(s, ["--iteration", "3", "--reuse-skill-runs", "9"]).status, 2);
+  assert.equal(evals(s, ["--iteration", "4", "--reuse-skill-runs", "1", "--allow-exec"]).status, 2, "other options");
 });

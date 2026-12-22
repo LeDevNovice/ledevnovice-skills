@@ -9,6 +9,7 @@ Three kinds of evidence, in the order you write them (ADR-0004).
 - [3. Library: shadowing between skills](#3-library-shadowing-between-skills)
 - [4. Recording the benchmark](#4-recording-the-benchmark)
 - [5. Control on a new model](#5-control-on-a-new-model)
+- [6. One sentence instead of the skill](#6-one-sentence-instead-of-the-skill)
 - [When to re-run](#when-to-re-run)
 
 ## 1. Output quality: evals/evals.json
@@ -161,6 +162,18 @@ Runs each case once without the skill, grades it and compares it with the record
 benchmark. It answers `outgrown`, `gap` or `unclear`, with the next step (ADR-0010).
 Use the same `--allow-exec` as the recorded benchmark. The benchmark must hold the
 precision of both sides to answer `outgrown`.
+
+## 6. One sentence instead of the skill
+
+```bash
+npm run evals -- reviewing-patches --workspace <dir> --iteration <new number> \
+  --reuse-skill-runs <iteration> --note "Check each finding in the code."
+```
+
+A skill must beat not only the model alone, but also the sentence that anyone would
+add to the request. This runs each case once with that sentence and no skill. It reuses
+the reviews already written with the skill, and one blind grader compares both.
+Write the decision rule before the run.
 
 ## When to re-run
 
