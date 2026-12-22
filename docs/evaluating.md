@@ -173,7 +173,8 @@ npm run evals -- reviewing-patches --workspace <dir> --iteration <new number> \
 A skill must beat not only the model alone, but also the sentence that anyone would
 add to the request. This runs each case once with that sentence and no skill. It reuses
 the reviews already written with the skill, and one blind grader compares both.
-Write the decision rule before the run.
+Write the decision rule before the run. Do this first, before writing the skill
+(ADR-0011).
 
 ## When to re-run
 

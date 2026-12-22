@@ -3,12 +3,15 @@ name: reviewing-code-changes
 description: "Reviews a code change (diff, patch, commit range, branch or pull request) and decides whether it can merge. Use when the user asks for a code review, asks whether a pull request or change can be approved or merged, or wants their own change checked before opening a pull request."
 license: Apache-2.0
 metadata:
-  version: "0.1.3"
-  status: experimental
+  version: "0.1.4"
+  status: deprecated
+  superseded-by: none
   category: code-quality-review
 ---
 
 # Reviewing code changes
+
+> Retired on 2026-12-22. On claude-opus-5-5, adding this to the request does as well for about half the tokens: "Check every finding in the code before reporting it. Report everything that blocks the merge, then at most three non-blocking remarks. Leave out style, naming, changelog and optional suggestions."
 
 Decide whether the change can merge, and tell the author only what is worth acting on. Precision comes before coverage: developers act on a small share of AI review comments, and false or trivial findings are the main reason. A review with zero findings is a valid result when the change is sound.
 
