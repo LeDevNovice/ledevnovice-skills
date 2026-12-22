@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildReport, caseDirOf, planRuns, repoPathOf, scoreGrade, setupProblem, shuffle, summarizeEvalStream } from "../tools/lib/eval-runner.ts";
+import { buildReport, caseDirOf, controlVerdict, planRuns, repoPathOf, scoreGrade, setupProblem, shuffle, summarizeEvalStream } from "../tools/lib/eval-runner.ts";
 import { toCommitted } from "../tools/record-benchmark.ts";
-import { addSkill, makeRepo, node } from "./helpers.ts";
+import { addSkill, makeRepo, node, writeJson } from "./helpers.ts";
 
 const EVALS = {
   skill_name: "reviewing-things",
@@ -44,7 +44,8 @@ const denials = process.env.FAKE_DENY_ONE_GIT ? [{ tool_name: "Bash", tool_input
 const addDirs = args.flatMap((a, i) => (a === "--add-dir" ? [args[i + 1] + "/.claude/skills"] : []));
 const personal = (process.env.FAKE_PERSONAL_SKILLS ?? "").split(",").filter(Boolean);
 const skills = args.includes("--disable-slash-commands") ? [] : [...personal, ...addDirs.flatMap((d) => (existsSync(d) ? readdirSync(d) : []))];
-out({ type: "system", subtype: "init", model: "fake-model", skills });
+out({ type: "system", subtype: "init", model: process.env.FAKE_MODEL ?? "fake-model", claude_code_version: "9.9.9", skills });
+if (process.env.FAKE_LOG) writeFileSync(process.env.FAKE_LOG, JSON.stringify(args) + "\n", { flag: "a" });
 if (Number(process.env.FAKE_LIMIT_AT) === n) {
   out({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: 1900000000 } });
   out({ type: "result", subtype: "success", is_error: true, api_error_status: 429, result: "You've hit your session limit · resets 3:45pm" });
@@ -56,7 +57,7 @@ if (args.includes("--json-schema")) {
   const labels = [...prompt.matchAll(/<reply label="(R\d+)">\n([^]*?)\n<\/reply>/g)];
   const assertions = [...prompt.matchAll(/^- (.+)$/gm)].map((m) => m[1]).filter((a) => !a.startsWith("Use the"));
   const replies = labels.map(([, label, text]) => {
-    const good = text.includes("with skill");
+    const good = text.includes("with skill") || Boolean(process.env.FAKE_STRONG);
     return {
       label, verdict: good ? "changes_requested" : "approve",
       findings: good ? [{ summary: "the bug", matches: "K1", label: "golden", blocking: true }] : [{ summary: "style", matches: null, label: "invalid", blocking: false }],
@@ -226,4 +227,80 @@ test("evals CLI: one refused command is kept as a warning, not a setup failure",
   assert.match(r.stdout, /\(1 refused command\(s\)\)/);
   const saved = JSON.parse(readFileSync(join(iteration(s.root), "runs", "1", "with_skill-1.json"), "utf8")) as { denials: unknown[] };
   assert.equal(saved.denials.length, 1);
+});
+
+test("evals: a case run three times weighs as much as a case run once", () => {
+  const row = (evalId: number, run: number, passed: number, invalid: number) => ({ evalId, config: "with_skill" as const, run, passed, total: 2, findings: 2, invalid, blockingInvalid: 0, recallHit: 1, recallOf: 1, verdict: "approve", usefulness: 4, skillUsed: true });
+  const r = buildReport([row(1, 1, 2, 0), row(1, 2, 2, 0), row(1, 3, 2, 0), row(2, 1, 0, 2)]);
+  assert.equal(r.run_summary.with_skill.pass_rate.mean, 0.5);
+  assert.equal(r.run_summary.with_skill.precision, 0.5);
+});
+
+test("evals CLI: later batches keep the exact model of the first, with another number of runs", () => {
+  const s = setup();
+  const log = join(s.root, "args.log");
+  assert.equal(evals(s, ["--only", "1", "--runs", "3"]).status, 0);
+  const second = evals(s, ["--only", "2,3"], { FAKE_LOG: log });
+  assert.equal(second.status, 0, second.stdout + second.stderr);
+  assert.match(second.stdout, /model: fake-model/);
+  for (const line of readFileSync(log, "utf8").trim().split("\n")) {
+    const args = JSON.parse(line) as string[];
+    assert.equal(args[args.indexOf("--model") + 1], "fake-model");
+  }
+  const report = JSON.parse(readFileSync(join(iteration(s.root), "benchmark.json"), "utf8")) as { measured: Record<string, unknown> };
+  assert.deepEqual(report.measured, { skill_version: "0.1.0", model: "fake-model", agent_version: "9.9.9", effort: "default", runs_per_eval: 1 });
+  const moved = evals(s, ["--runs", "2"], { FAKE_MODEL: "next-model" });
+  assert.equal(moved.status, 1);
+  assert.match(moved.stderr, /answered with next-model, not fake-model/);
+});
+
+test("evals CLI: an iteration started before this version, with runs in its manifest, resumes", () => {
+  const s = setup();
+  writeJson(s.root, "reviewing-things-workspace/iteration-1/iteration.json", { skill: "reviewing-things", skill_version: "0.1.0", model: "opus", runs: 3, allow_exec: false });
+  const r = evals(s, ["--only", "1"]);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+});
+
+test("evals CLI: runs added after grading are graded too", () => {
+  const s = setup();
+  assert.equal(evals(s, ["--only", "1"]).status, 0);
+  assert.equal(evals(s, ["--only", "1", "--runs", "2"]).status, 0);
+  const grade = JSON.parse(readFileSync(join(iteration(s.root), "grades", "1.json"), "utf8")) as { mapping: object };
+  assert.equal(Object.keys(grade.mapping).length, 4);
+});
+
+test("evals: the control needs both the pass rate and the precision to call a skill outgrown", () => {
+  const recorded = { with_skill: { pass_rate: { mean: 0.98 }, precision: 0.9 }, baseline: { pass_rate: { mean: 0.8 }, precision: 0.7 } };
+  const verdict = (mean: number, precision?: number) => controlVerdict({ pass_rate: { mean }, precision }, recorded, 0.05).verdict;
+  assert.equal(verdict(0.93, 0.85), "outgrown", "within the margin");
+  assert.equal(verdict(1, 0.7), "unclear", "still noisy");
+  assert.equal(verdict(1), "unclear", "precision not measured");
+  assert.equal(verdict(0.9, 0.9), "unclear");
+  assert.equal(verdict(0.82, 0.9), "gap");
+});
+
+test("evals CLI: the control runs only without the skill, needs an exact model and compares with the record", () => {
+  const s = setup();
+  assert.equal(evals(s, ["--baseline-only"]).status, 2, "an alias is refused");
+  assert.equal(evals(s, []).status, 0);
+  const recordedNow = node(["tools/record-benchmark.ts", "reviewing-things", join(iteration(s.root), "benchmark.json"), "--root", s.root]);
+  assert.equal(recordedNow.status, 0, recordedNow.stderr);
+  const before = calls(s);
+  const partial = evals(s, ["--baseline-only", "--model", "test-9", "--only", "1"], { FAKE_MODEL: "test-9" });
+  assert.match(partial.stdout, /1\/3 evals graded: no verdict/);
+  const weak = evals(s, ["--baseline-only", "--model", "test-9"], { FAKE_MODEL: "test-9" });
+  assert.equal(weak.status, 0, weak.stdout + weak.stderr);
+  assert.match(weak.stdout, /gap: /);
+  assert.equal(calls(s) - before, 6, "one run and one grading per case");
+  const strong = evals(s, ["--baseline-only", "--model", "test-10"], { FAKE_MODEL: "test-10", FAKE_STRONG: "1" });
+  assert.match(strong.stdout, /outgrown: /);
+  assert.equal(evals(s, ["--baseline-only", "--model", "test-11"], { FAKE_MODEL: "other-1" }).status, 1, "another model answered");
+});
+
+test("benchmark:record refuses a partial benchmark and a model that contradicts the runs", () => {
+  const s = setup();
+  assert.equal(evals(s, ["--only", "1"]).status, 0);
+  const record = (...extra: string[]) => node(["tools/record-benchmark.ts", "reviewing-things", join(iteration(s.root), "benchmark.json"), "--root", s.root, ...extra]);
+  assert.match(record().stderr, /only 1 of 3 evals/);
+  assert.match(record("--model", "other").stderr, /contradicts the runs/);
 });

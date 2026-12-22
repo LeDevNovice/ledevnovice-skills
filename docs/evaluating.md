@@ -8,6 +8,7 @@ Three kinds of evidence, in the order you write them (ADR-0004).
 - [2. Triggering: train and validation queries](#2-triggering-train-and-validation-queries)
 - [3. Library: shadowing between skills](#3-library-shadowing-between-skills)
 - [4. Recording the benchmark](#4-recording-the-benchmark)
+- [5. Control on a new model](#5-control-on-a-new-model)
 - [When to re-run](#when-to-re-run)
 
 ## 1. Output quality: evals/evals.json
@@ -42,7 +43,7 @@ produces a `benchmark.json`.
 ### Running them with Claude Code
 
 ```bash
-npm run evals -- <skill> --workspace <dir> --only 1,2 --runs 3 --allow-exec
+npm run evals -- <skill> --workspace <dir> --only 1,2 --allow-exec
 npm run evals -- <skill> --stage status
 ```
 
@@ -73,9 +74,14 @@ limits, like any other Claude use. The runner is built to be split:
   code 3. The same command resumes after the reset.
 - The runner stops before starting a new run once the plan reports `--stop-at`
   percent of a window used (default 80). `--max-runs` caps a batch.
-- An iteration records its model, runs, version and options in
+- An iteration records its model, effort, skill version and options in
   `iteration.json`. Each later batch must use the same ones, so batches add up
-  to one measurement.
+  to one measurement. The number of runs may differ: every case weighs the same.
+- `--model opus` is resolved by the first run. Later batches ask for that exact
+  model, even if the alias has moved, and any other model is refused.
+
+One run per case is the default. To be more certain, add cases rather than runs
+(ADR-0010).
 
 Run reviews in batches of cases with `--only`. Start with the smallest batch,
 and check your usage page before and after it: what that batch used tells how
@@ -130,19 +136,32 @@ a skill; REPO-006 warns earlier, on word overlap alone.
 
 ```bash
 npm run benchmark:record -- reviewing-patches \
-  reviewing-patches-workspace/iteration-3/benchmark.json \
-  --model <model-id> --runs 3
+  reviewing-patches-workspace/iteration-3/benchmark.json
 npm run catalog
 ```
 
-This writes `evals/benchmark.json` with the date, model, agent, runs, number of
-cases and skill version, and checks that the delta matches the two
+A benchmark that another tool produced also needs `--model <id> --runs <n>`.
+
+This writes `evals/benchmark.json` with the date, model, agent and its version,
+effort, runs, number of cases and skill version, and checks that the delta matches the two
 configurations. The README shows the delta. A skill becomes `stable` only with
 a positive delta for its current major.minor (SKL-016).
+
+## 5. Control on a new model
+
+```bash
+npm run evals -- reviewing-patches --workspace <dir> --baseline-only --model <exact id>
+```
+
+Runs each case once without the skill, grades it and compares it with the recorded
+benchmark. It answers `outgrown`, `gap` or `unclear`, with the next step (ADR-0010).
+Use the same `--allow-exec` as the recorded benchmark. The benchmark must hold the
+precision of both sides to answer `outgrown`.
 
 ## When to re-run
 
 - Minor or major version: re-run evals and record a new benchmark.
-- New model generation: re-run everything. A skill the model has outgrown shows
-  a delta near zero; demote or deprecate it.
+- New model that you adopt: run the control above, and both sides only if it is
+  `unclear`. Do not test models you do not use.
+- A failure in real use: add it as a case. No re-run is due until the skill changes.
 - Description change: re-run trigger evals for that skill and the library run.

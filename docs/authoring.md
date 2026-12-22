@@ -122,7 +122,7 @@ through these. Sources: [Anthropic skill authoring best practices](https://platf
 | Status | Enters when | Leaves when |
 | --- | --- | --- |
 | `experimental` | Created with `npm run new`. Needs SPEC, SKL and REPO rules green, including 3+ evals. | It meets the `stable` bar, or it is deleted. |
-| `stable` | Train and validation trigger queries (20+), and a benchmark with a positive delta for the current major.minor (SKL-015, SKL-016). | A re-run on a new model shows no gain: back to `experimental` or `deprecated`. |
+| `stable` | Train and validation trigger queries (20+), and a benchmark with a positive delta for the current major.minor (SKL-015, SKL-016). | The control on a newly adopted model says `outgrown` (ADR-0010): `deprecated`. |
 | `deprecated` | `metadata.superseded-by` names its replacement or `none` (SKL-007). | Removed in a later major release of the repository. |
 
 Versions follow semver per skill: patch for wording and gotchas, minor for new

@@ -20,10 +20,12 @@ function measuredGain(skill: Skill): string {
   const path = join(skill.dir, "evals", "benchmark.json");
   if (!existsSync(path)) return "not measured";
   const { value } = readJson(path);
-  const delta = (value as { run_summary?: { delta?: { pass_rate?: unknown } } } | undefined)?.run_summary?.delta?.pass_rate;
+  const doc = value as { recorded?: { model?: unknown; date?: unknown }; run_summary?: { delta?: { pass_rate?: unknown } } } | undefined;
+  const delta = doc?.run_summary?.delta?.pass_rate;
   if (typeof delta !== "number") return "invalid";
   const points = Math.round(delta * 1000) / 10;
-  return `${points > 0 ? "+" : ""}${points} pts`;
+  // A gain without its model and date reads as a permanent property (ADR-0010).
+  return `${points > 0 ? "+" : ""}${points} pts (${cell(doc?.recorded?.model)}, ${cell(doc?.recorded?.date)})`;
 }
 
 /** The generated catalog block, markers included. Deterministic: sorted by skill name. */

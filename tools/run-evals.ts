@@ -4,8 +4,12 @@
  * and safe to split across usage-limit windows (docs/evaluating.md).
  *
  *   npm run evals -- <skill> --workspace <dir> [--stage all|review|grade|report|status]
- *     [--only 7,8] [--runs 3] [--model opus] [--allow-exec] [--stop-at 80]
- *     [--max-runs <n>] [--iteration 1] [--timeout-min 20]
+ *     [--only 7,8] [--runs 1] [--model opus] [--effort <level>] [--allow-exec]
+ *     [--stop-at 80] [--max-runs <n>] [--iteration 1] [--timeout-min 20]
+ *   npm run evals -- <skill> --workspace <dir> --baseline-only --model <exact id>
+ *
+ * --baseline-only is the control for a new model (ADR-0010): it runs the cases
+ * without the skill and compares them with the recorded evals/benchmark.json.
  *
  * Every finished run is saved in <skill>-workspace/iteration-<n>/ (git-ignored) and
  * skipped next time. The command stops before the next run when the plan reports
@@ -14,13 +18,14 @@
  * 1 failure, 2 usage error.
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
-  CONFIGS, buildReport, caseDirOf, repoPathOf, setupProblem, gradeArgs, gradePrompt, installSkill, parseGrade, planRuns, prepareCase,
-  readSavedRuns, reportMarkdown, reviewArgs, reviewPrompt, runClaude, runFile, saveJson, scoreGrade, shuffle, toSavedRun,
-  type Config, type EvalCase, type ReviewSetup, type StreamSummary,
+  CONFIGS, buildReport, caseDirOf, controlVerdict, repoPathOf, setupProblem, gradeArgs, gradePrompt, installSkill, parseGrade, planRuns, prepareCase,
+  readSavedRuns, reportMarkdown, reviewArgs, reviewPrompt, runClaude, runFile, saveJson, savedModel, scoreGrade, shuffle, toSavedRun,
+  type Config, type EvalCase, type Measured, type Quality, type ReviewSetup, type StreamSummary,
 } from "./lib/eval-runner.ts";
+import { OUTGROWN_MARGIN } from "./lib/policy.ts";
 import { loadSkill, metadataOf } from "./lib/skill.ts";
 
 const PAUSED = 3;
@@ -37,7 +42,9 @@ const { values, positionals } = parseArgs({
     workspace: { type: "string" },
     stage: { type: "string", default: "all" },
     only: { type: "string" },
-    runs: { type: "string", default: "3" },
+    runs: { type: "string", default: "1" },
+    effort: { type: "string" },
+    "baseline-only": { type: "boolean", default: false },
     model: { type: "string", default: "opus" },
     "allow-exec": { type: "boolean", default: false },
     "stop-at": { type: "string", default: "80" },
@@ -70,23 +77,43 @@ const evalsPath = join(skill.dir, "evals", "evals.json");
 if (!existsSync(evalsPath)) fail(`${evalsPath} not found`);
 const evals = (JSON.parse(readFileSync(evalsPath, "utf8")) as { evals: EvalCase[] }).evals;
 if (only?.some((id) => !evals.some((e) => e.id === id))) fail(`--only names an eval id that is not in evals.json`);
-const iterationDir = join(root, `${skillName}-workspace`, `iteration-${values.iteration}`);
+const control = values["baseline-only"];
+const configs: readonly Config[] = control ? ["without_skill"] : CONFIGS;
+// An alias such as "opus" moves to the next model on its own: a control names its model.
+if (control && !/\d/.test(values.model)) fail("--baseline-only needs the exact model id (--model claude-opus-5-6), not an alias");
+const iterationName = control ? `control-${values.model.replace(/[^\w.-]/g, "_")}` : `iteration-${values.iteration}`;
+const iterationDir = join(root, `${skillName}-workspace`, iterationName);
 const version = metadataOf(skill).version ?? "0.0.0";
 
-// Every batch of one iteration must measure the same thing.
+// Every batch of one iteration must measure the same thing. The number of runs may
+// differ between batches: the report weighs every case the same (ADR-0010).
 const manifestPath = join(iterationDir, "iteration.json");
-const manifest = { skill: skillName, skill_version: version, model: values.model, runs, allow_exec: values["allow-exec"] };
+const manifest = { skill: skillName, skill_version: version, model: values.model, effort: values.effort ?? "default", allow_exec: values["allow-exec"] };
 if (stage !== "status" && stage !== "report") {
   if (existsSync(manifestPath)) {
-    const saved = JSON.parse(readFileSync(manifestPath, "utf8")) as typeof manifest;
+    const saved = JSON.parse(readFileSync(manifestPath, "utf8")) as Partial<typeof manifest>;
+    saved.effort ??= "default"; // iterations started before --effort existed
     for (const key of Object.keys(manifest) as (keyof typeof manifest)[]) {
-      if (saved[key] !== manifest[key]) fail(`iteration-${values.iteration} was started with ${key}=${String(saved[key])}, not ${String(manifest[key])}. Use the same options, or a new --iteration.`);
+      if (saved[key] !== manifest[key]) fail(`${iterationName} was started with ${key}=${String(saved[key])}, not ${String(manifest[key])}. Use the same options, or a new --iteration.`);
     }
   } else saveJson(manifestPath, manifest);
 }
 
 const workspace = values.workspace ? resolve(values.workspace) : undefined;
-const setup: ReviewSetup = { skillName, skillDir: skill.dir, model: values.model, allowExec: values["allow-exec"] };
+function modelOfSavedRuns(): string | undefined {
+  try {
+    return savedModel(evals.flatMap((e) => readSavedRuns(iterationDir, e.id)));
+  } catch (err) {
+    fail((err as Error).message, 1);
+  }
+}
+
+// "opus" may name another model today than when the iteration started: later
+// batches ask for the exact model of the saved runs.
+let iterationModel = stage === "status" ? undefined : modelOfSavedRuns();
+if (iterationModel && iterationModel !== values.model && ["all", "review", "grade"].includes(stage)) console.log(`model: ${iterationModel} (the one this iteration started with)`);
+const model = iterationModel ?? values.model;
+const setup: ReviewSetup = { skillName, skillDir: skill.dir, model, allowExec: values["allow-exec"], effort: values.effort };
 const selected = evals.filter((e) => !only || only.includes(e.id));
 let claudeCalls = 0;
 
@@ -127,7 +154,7 @@ function budgetLeft(): boolean {
 
 async function review(): Promise<boolean> {
   const ws = needWorkspace();
-  const todo = planRuns(selected, runs).filter((item) => !existsSync(runFile(iterationDir, item)));
+  const todo = planRuns(selected, runs, undefined, configs).filter((item) => !existsSync(runFile(iterationDir, item)));
   console.log(`reviews: ${todo.length} to run`);
   let failures = 0;
   for (const item of todo) {
@@ -155,6 +182,11 @@ async function review(): Promise<boolean> {
         continue;
       }
       failures = 0;
+      if (s.model) {
+        const wanted = iterationModel ?? (control ? values.model : undefined);
+        if (wanted && !s.model.startsWith(wanted)) fail(`eval ${item.evalId}: Claude Code answered with ${s.model}, not ${wanted}. Nothing saved: one iteration measures one model.`, 1);
+        iterationModel ??= s.model;
+      }
       if (item.config === "with_skill" && !s.loadedSkills.includes(skillName)) fail(`Claude Code did not load ${skillName} in the with_skill run: setup problem, nothing saved`, 1);
       if (item.config === "without_skill" && s.loadedSkills.length > 0) fail(`skills were loaded in a without_skill run (${s.loadedSkills.join(", ")}): nothing saved`, 1);
       const saved = { ...toSavedRun(item, s, skillName, Date.now() - started), denials: s.denials };
@@ -174,12 +206,13 @@ async function grade(): Promise<boolean> {
   const ws = needWorkspace();
   for (const e of selected) {
     const gradePath = join(iterationDir, "grades", `${e.id}.json`);
-    if (existsSync(gradePath)) continue;
     const saved = readSavedRuns(iterationDir, e.id);
-    if (saved.length < runs * CONFIGS.length) {
-      console.log(`- eval ${e.id}: ${saved.length}/${runs * CONFIGS.length} reviews, not graded yet`);
+    if (configs.some((c) => saved.filter((r) => r.config === c).length < runs)) {
+      if (!existsSync(gradePath)) console.log(`- eval ${e.id}: ${saved.length}/${runs * configs.length} reviews, not graded yet`);
       continue;
     }
+    // Graded already, unless runs were added since.
+    if (existsSync(gradePath) && Object.keys((JSON.parse(readFileSync(gradePath, "utf8")) as { mapping: object }).mapping).length >= saved.length) continue;
     if (!budgetLeft()) return false;
     const order = shuffle(saved, e.id * 1000 + Number(values.iteration));
     const labelled = order.map((r, i) => ({ label: `R${i + 1}`, reply: r.reply }));
@@ -188,7 +221,7 @@ async function grade(): Promise<boolean> {
     try {
       claudeCalls++;
       const s = await runClaude({
-        command: values.claude, leadingArgs: values["claude-arg"], args: gradeArgs(values.model),
+        command: values.claude, leadingArgs: values["claude-arg"], args: gradeArgs(iterationModel ?? model),
         prompt: gradePrompt(e, join(run.root, "cases"), labelled), cwd: join(run.root, "cases", repoPathOf(e.prompt) ?? ""), timeoutMs,
       });
       exitOnLimit(s);
@@ -216,22 +249,49 @@ function report(): void {
   const graded = new Set(scored.map((r) => r.evalId)).size;
   if (graded === 0) fail("no graded eval yet: run the review and grade stages first", 1);
   const gradedIds = new Set(scored.map((x) => x.evalId));
-  const tokens: Partial<Record<Config, number[]>> = {};
-  for (const id of gradedIds) for (const saved of readSavedRuns(iterationDir, id)) if (saved.tokens) (tokens[saved.config] ??= []).push(saved.tokens);
-  const r = buildReport(scored, tokens);
+  const savedRuns = [...gradedIds].flatMap((id) => readSavedRuns(iterationDir, id));
+  const r = buildReport(scored, savedRuns.flatMap((s) => (s.tokens ? [{ evalId: s.evalId, config: s.config, tokens: s.tokens }] : [])));
+  const started = existsSync(manifestPath) ? (JSON.parse(readFileSync(manifestPath, "utf8")) as Partial<typeof manifest>) : {};
+  const versions = [...new Set(savedRuns.flatMap((s) => (s.agent_version ? [s.agent_version] : [])))];
+  const measured: Measured = {
+    skill_version: started.skill_version ?? version,
+    ...(iterationModel ? { model: iterationModel } : {}),
+    ...(versions.length ? { agent_version: versions.join(", ") } : {}),
+    effort: started.effort ?? "default",
+    runs_per_eval: Math.min(...[...gradedIds].flatMap((id) => configs.map((c) => scored.filter((s) => s.evalId === id && s.config === c).length))),
+  };
+  if (control) return reportControl(r.run_summary.without_skill, graded, measured);
+  r.measured = measured;
   saveJson(join(iterationDir, "benchmark.json"), r);
-  const md = reportMarkdown(r, skillName, values.model);
+  const md = reportMarkdown(r, skillName, iterationModel ?? values.model);
   writeFileSync(join(iterationDir, "summary.md"), md);
   console.log(md);
   if (graded < evals.length) console.log(`⚠ ${graded}/${evals.length} evals graded: finish the others before recording this benchmark.`);
-  else console.log(`Record it: npm run benchmark:record -- ${skillName} ${join(iterationDir, "benchmark.json")} --model <model id> --runs ${runs}`);
+  else console.log(`Record it: npm run benchmark:record -- ${skillName} "${relative(root, join(iterationDir, "benchmark.json")).replaceAll("\\", "/")}"${iterationModel ? "" : " --model <model id>"}`);
+}
+
+/** The model alone against the recorded benchmark: advice for a human, never a gate. */
+function reportControl(alone: Quality, graded: number, measured: Measured): void {
+  if (graded < evals.length) return console.log(`⚠ ${graded}/${evals.length} evals graded: no verdict until every case is, because cases differ in difficulty.`);
+  const path = join(skill.dir, "evals", "benchmark.json");
+  if (!existsSync(path)) fail("no evals/benchmark.json to compare with: record a benchmark with and without the skill first", 1);
+  const recorded = JSON.parse(readFileSync(path, "utf8")) as { recorded: { model: string; date: string; baseline: string }; run_summary: { with_skill: Quality; baseline: Quality } };
+  if (recorded.recorded.baseline !== "without_skill") fail("the recorded baseline is an older version of the skill, not the model alone: record a without_skill benchmark first", 1);
+  const { verdict, reason } = controlVerdict(alone, recorded.run_summary, OUTGROWN_MARGIN);
+  saveJson(join(iterationDir, "control.json"), { date: new Date().toISOString().slice(0, 10), measured, alone, compared_with: recorded, verdict, reason });
+  const next = {
+    outgrown: "Retire it: set metadata.status to deprecated, and keep these figures in evals/results.md.",
+    gap: "Keep the skill. Nothing more to run.",
+    unclear: `Measure both sides on this model: npm run evals -- ${skillName} --workspace <dir> --iteration <new number> --model ${values.model}`,
+  }[verdict];
+  console.log(`\n${verdict}: ${reason}.\nCompared with ${recorded.recorded.model}, ${recorded.recorded.date}. ${next}`);
 }
 
 function status(): void {
   for (const e of evals) {
     const done = readSavedRuns(iterationDir, e.id).length;
     const graded = existsSync(join(iterationDir, "grades", `${e.id}.json`));
-    console.log(`eval ${String(e.id).padStart(2)} ${caseDirOf(e.prompt) ?? ""}: ${done}/${runs * CONFIGS.length} reviews${graded ? ", graded" : ""}`);
+    console.log(`eval ${String(e.id).padStart(2)} ${caseDirOf(e.prompt) ?? ""}: ${done} review(s) saved, ${runs * configs.length} wanted${graded ? ", graded" : ""}`);
   }
 }
 

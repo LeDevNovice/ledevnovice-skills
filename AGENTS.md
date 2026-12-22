@@ -15,7 +15,9 @@ every rule there has an ID, and the checks quote those IDs.
 | `npm run catalog` | Regenerate the README catalog. Never edit it by hand. |
 | `npm run triggers -- skill <name>` | Trigger eval for one skill (spends tokens). |
 | `npm run triggers -- library` | Trigger eval with every skill installed: finds shadowing. |
-| `npm run benchmark:record -- <name> <benchmark.json> --model <id> --runs <n>` | Commit the measured gain of a skill. |
+| `npm run evals -- <name> --workspace <dir>` | Output evals with and without the skill (spends tokens). |
+| `npm run evals -- <name> --workspace <dir> --baseline-only --model <exact id>` | Control on a new model: does it still need the skill? |
+| `npm run benchmark:record -- <name> <benchmark.json>` | Commit the measured gain of a skill. |
 
 ## How to write or change a skill
 

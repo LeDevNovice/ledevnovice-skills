@@ -45,6 +45,13 @@ export const TRIGGER_RATE_THRESHOLD = 0.5;
 /** agentskills.io: run each trigger query several times; 3 is the suggested starting point. */
 export const DEFAULT_TRIGGER_RUNS = 3;
 
+/**
+ * How close the model alone must come to the level recorded with the skill for the
+ * control to call the skill outgrown (ADR-0010). House heuristic, not a statistical
+ * bound: with about ten cases, a smaller difference is noise.
+ */
+export const OUTGROWN_MARGIN = 0.05;
+
 /** Entries allowed at the top of a skill directory (ADR-0002, ADR-0008). */
 export const ALLOWED_SKILL_ENTRIES: ReadonlySet<string> = new Set([
   "SKILL.md",

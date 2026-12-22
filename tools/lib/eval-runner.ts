@@ -44,6 +44,8 @@ export interface StreamSummary {
   loadedSkills: string[];
   invokedSkills: string[];
   model?: string | undefined;
+  /** Claude Code version, from the init event. */
+  agentVersion?: string | undefined;
   costUsd?: number | undefined;
   tokens?: number | undefined;
   turns?: number | undefined;
@@ -54,6 +56,7 @@ export interface StreamSummary {
 export interface SavedRun extends RunPlanItem {
   reply: string;
   model?: string | undefined;
+  agent_version?: string | undefined;
   skill_used: boolean;
   other_skills: string[];
   cost_usd?: number | undefined;
@@ -63,11 +66,11 @@ export interface SavedRun extends RunPlanItem {
   date: string;
 }
 
-export function planRuns(evals: EvalCase[], runs: number, only?: number[]): RunPlanItem[] {
+export function planRuns(evals: EvalCase[], runs: number, only?: number[], configs: readonly Config[] = CONFIGS): RunPlanItem[] {
   const plan: RunPlanItem[] = [];
   for (const e of evals) {
     if (only && !only.includes(e.id)) continue;
-    for (let run = 1; run <= runs; run++) for (const config of CONFIGS) plan.push({ evalId: e.id, config, run });
+    for (let run = 1; run <= runs; run++) for (const config of configs) plan.push({ evalId: e.id, config, run });
   }
   return plan;
 }
@@ -109,6 +112,7 @@ export function summarizeEvalStream(lines: string[]): StreamSummary {
     if (event["type"] === "system" && event["subtype"] === "init") {
       summary.loadedSkills = Array.isArray(event["skills"]) ? (event["skills"] as string[]) : [];
       summary.model = typeof event["model"] === "string" ? event["model"] : undefined;
+      if (typeof event["claude_code_version"] === "string") summary.agentVersion = event["claude_code_version"];
     } else if (event["type"] === "rate_limit_event") {
       const info = (event["rate_limit_info"] ?? {}) as Record<string, unknown>;
       const u = utilizationOf(info["utilization"]);
@@ -242,6 +246,8 @@ export interface ReviewSetup {
   skillDir: string;
   model: string;
   allowExec: boolean;
+  /** Undefined leaves Claude Code's own default. */
+  effort?: string | undefined;
 }
 
 export function reviewPrompt(e: EvalCase, config: Config, casesRoot: string, setup: ReviewSetup): string {
@@ -267,6 +273,7 @@ export function reviewArgs(config: Config, setup: ReviewSetup, skillHome: string
     "-p",
     "--output-format", "stream-json", "--verbose",
     "--model", setup.model,
+    ...(setup.effort ? ["--effort", setup.effort] : []),
     "--no-session-persistence",
     "--permission-mode", "dontAsk",
     ...(config === "with_skill" ? ["--add-dir", skillHome] : []),
@@ -293,6 +300,7 @@ export function toSavedRun(item: RunPlanItem, s: StreamSummary, skillName: strin
     ...item,
     reply: s.text,
     model: s.model,
+    agent_version: s.agentVersion,
     skill_used: s.invokedSkills.includes(skillName),
     other_skills: s.invokedSkills.filter((name) => name !== skillName),
     cost_usd: s.costUsd,
@@ -499,47 +507,82 @@ export function scoreGrade(evalId: number, grade: Grade, mapping: Record<string,
   });
 }
 
+const sum = (values: number[]): number => values.reduce((a, b) => a + b, 0);
+const mean = (values: number[]): number => sum(values) / Math.max(values.length, 1);
+
 function stat(values: number[]): { mean: number; stddev: number } {
-  const mean = values.reduce((a, b) => a + b, 0) / Math.max(values.length, 1);
-  const variance = values.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(values.length, 1);
-  return { mean: Number(mean.toFixed(4)), stddev: Number(Math.sqrt(variance).toFixed(4)) };
+  const m = mean(values);
+  const variance = mean(values.map((v) => (v - m) ** 2));
+  return { mean: Number(m.toFixed(4)), stddev: Number(Math.sqrt(variance).toFixed(4)) };
+}
+
+export interface ConfigSummary {
+  pass_rate: { mean: number; stddev: number };
+  precision?: number;
+  tokens?: { mean: number };
 }
 
 export interface Report {
   run_summary: {
-    with_skill: { pass_rate: { mean: number; stddev: number } };
-    without_skill: { pass_rate: { mean: number; stddev: number } };
+    with_skill: ConfigSummary;
+    without_skill: ConfigSummary;
     delta: { pass_rate: number };
   };
   details: Record<Config, { runs: number; precision: number | null; recall: number | null; invalid: number; blocking_invalid: number; findings_per_reply: number; usefulness: number; skill_used: number; tokens_per_reply: number | null }>;
   cases: number;
+  /** What was measured, read from the saved runs; benchmark:record copies it. */
+  measured?: Measured;
 }
 
-export function buildReport(scored: ScoredRun[], tokens: Partial<Record<Config, number[]>> = {}): Report {
+export interface Measured {
+  skill_version: string;
+  /** Exact model id, not the alias. */
+  model?: string;
+  /** Claude Code version(s), when the runs recorded them. */
+  agent_version?: string;
+  effort: string;
+  /** Fewest runs of one configuration on one case. */
+  runs_per_eval: number;
+}
+
+/**
+ * Every case weighs the same, whatever its number of runs: a case run three times
+ * must not count three times (ADR-0010).
+ */
+export function buildReport(scored: ScoredRun[], tokens: { evalId: number; config: Config; tokens: number }[] = []): Report {
   const details = {} as Report["details"];
   const passRates = {} as Record<Config, { mean: number; stddev: number }>;
   for (const config of CONFIGS) {
     const rows = scored.filter((r) => r.config === config);
-    const findings = rows.reduce((a, r) => a + r.findings, 0);
-    const invalid = rows.reduce((a, r) => a + r.invalid, 0);
-    const recallOf = rows.reduce((a, r) => a + r.recallOf, 0);
-    passRates[config] = stat(rows.map((r) => (r.total ? r.passed / r.total : 0)));
+    const ids = [...new Set(rows.map((r) => r.evalId))];
+    /** One value per case: the mean over its runs. */
+    const perCase = (value: (r: ScoredRun) => number): number[] => ids.map((id) => mean(rows.filter((r) => r.evalId === id).map(value)));
+    const findings = sum(perCase((r) => r.findings));
+    const invalidShare = sum(perCase((r) => r.invalid));
+    const recallOf = sum(perCase((r) => r.recallOf));
+    const used = tokens.filter((t) => t.config === config);
+    const tokenIds = [...new Set(used.map((t) => t.evalId))];
+    passRates[config] = stat(perCase((r) => (r.total ? r.passed / r.total : 0)));
     details[config] = {
       runs: rows.length,
-      precision: findings ? Number(((findings - invalid) / findings).toFixed(4)) : null,
-      recall: recallOf ? Number((rows.reduce((a, r) => a + r.recallHit, 0) / recallOf).toFixed(4)) : null,
-      invalid,
+      precision: findings ? Number(((findings - invalidShare) / findings).toFixed(4)) : null,
+      recall: recallOf ? Number((sum(perCase((r) => r.recallHit)) / recallOf).toFixed(4)) : null,
+      invalid: rows.reduce((a, r) => a + r.invalid, 0),
       blocking_invalid: rows.reduce((a, r) => a + r.blockingInvalid, 0),
-      findings_per_reply: rows.length ? Number((findings / rows.length).toFixed(2)) : 0,
-      usefulness: stat(rows.map((r) => r.usefulness)).mean,
+      findings_per_reply: ids.length ? Number((findings / ids.length).toFixed(2)) : 0,
+      usefulness: stat(perCase((r) => r.usefulness)).mean,
       skill_used: rows.filter((r) => r.skillUsed).length,
-      tokens_per_reply: tokens[config]?.length ? Math.round(stat(tokens[config]!).mean) : null,
+      tokens_per_reply: used.length ? Math.round(mean(tokenIds.map((id) => mean(used.filter((t) => t.evalId === id).map((t) => t.tokens))))) : null,
     };
   }
+  const summary = (config: Config): ConfigSummary => {
+    const { precision, tokens_per_reply } = details[config];
+    return { pass_rate: passRates[config], ...(precision === null ? {} : { precision }), ...(tokens_per_reply === null ? {} : { tokens: { mean: tokens_per_reply } }) };
+  };
   return {
     run_summary: {
-      with_skill: { pass_rate: passRates.with_skill },
-      without_skill: { pass_rate: passRates.without_skill },
+      with_skill: summary("with_skill"),
+      without_skill: summary("without_skill"),
       delta: { pass_rate: Number((passRates.with_skill.mean - passRates.without_skill.mean).toFixed(4)) },
     },
     details,
@@ -569,4 +612,45 @@ ${report.cases} cases, model ${model}, ${w.runs} runs with the skill and ${wo.ru
 
 Delta in assertion pass rate: ${(report.run_summary.delta.pass_rate * 100).toFixed(1)} points.
 `;
+}
+
+// ---------- control without the skill (ADR-0010) ----------
+
+export type ControlVerdict = "outgrown" | "gap" | "unclear";
+
+/** The two measures that decide, for one configuration. */
+export interface Quality {
+  pass_rate: { mean: number };
+  precision?: number | undefined;
+}
+
+/**
+ * Compares the model alone with the last recorded benchmark. "outgrown" needs both
+ * the pass rate and the precision to reach the level recorded with the skill: a
+ * skill can earn its place by removing noise that assertions do not see.
+ * "gap" only says that the model alone is no better than the recorded baseline; it
+ * does not prove that the skill still fills the gap on this model.
+ */
+export function controlVerdict(alone: Quality, recorded: { with_skill: Quality; baseline: Quality }, margin: number): { verdict: ControlVerdict; reason: string } {
+  const pct = (v: number): string => `${(v * 100).toFixed(1)} %`;
+  const rate = alone.pass_rate.mean;
+  const target = recorded.with_skill.pass_rate.mean;
+  const before = recorded.baseline.pass_rate.mean;
+  // Rounded: 0.93 >= 0.98 - 0.05 must not depend on floating point.
+  const atLeast = (value: number, goal: number): boolean => Math.round((value - goal) * 1e4) >= 0;
+  if (!atLeast(rate, target - margin)) {
+    if (!atLeast(rate, before + margin)) return { verdict: "gap", reason: `the model alone passes ${pct(rate)}, close to or below the recorded baseline (${pct(before)})` };
+    return { verdict: "unclear", reason: `the model alone passes ${pct(rate)}, between the recorded baseline (${pct(before)}) and the level with the skill (${pct(target)})` };
+  }
+  const goal = recorded.with_skill.precision;
+  if (goal === undefined || alone.precision === undefined) return { verdict: "unclear", reason: `the pass rate (${pct(rate)}) reaches the level with the skill, but precision is missing on one side, so noise cannot be compared` };
+  if (!atLeast(alone.precision, goal - margin)) return { verdict: "unclear", reason: `the pass rate (${pct(rate)}) reaches the level with the skill, but precision does not (${pct(alone.precision)} against ${pct(goal)})` };
+  return { verdict: "outgrown", reason: `the model alone reaches the level recorded with the skill: ${pct(rate)} passed, ${pct(alone.precision)} precision` };
+}
+
+/** One iteration measures one model: the exact id of the runs already saved, or undefined. */
+export function savedModel(runs: SavedRun[]): string | undefined {
+  const models = [...new Set(runs.flatMap((r) => (r.model ? [r.model] : [])))];
+  if (models.length > 1) throw new Error(`this iteration mixes models (${models.join(", ")}): its results are not one measurement. Start a new --iteration.`);
+  return models[0];
 }
