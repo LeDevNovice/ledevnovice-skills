@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, symlinkSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { addSkill, check, errorIds, makeRepo, writeFile } from "./helpers.ts";
+import { addSkill, check, errorIds, linkDirectory, makeRepo, writeFile } from "./helpers.ts";
 
 const NAME = "reviewing-patches";
 
@@ -30,9 +30,10 @@ test("SKL-009: unknown directory and symlink at the skill root", () => {
   const root = makeRepo();
   addSkill(root, NAME);
   mkdirSync(join(root, "skills", NAME, "docs"));
-  symlinkSync(join(root, "README.md"), join(root, "skills", NAME, "linked.md"));
+  linkDirectory(join(root, "template"), join(root, "skills", NAME, "linked"));
   const findings = check(root).filter((f) => f.rule === "SKL-009");
   assert.equal(findings.length, 2);
+  assert.equal(findings.filter((f) => f.message.includes("symlink")).length, 1);
 });
 
 test("SKL-009: the five allowed entries pass", () => {

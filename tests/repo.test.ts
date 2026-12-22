@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, symlinkSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { jaccard } from "../tools/lib/rules/repo.ts";
-import { addSkill, check, errorIds, frontmatterFor, ids, makeRepo, readJsonFile, REPO_ROOT, writeFile, writeJson } from "./helpers.ts";
+import { addSkill, check, errorIds, frontmatterFor, ids, linkDirectory, makeRepo, readJsonFile, REPO_ROOT, writeFile, writeJson } from "./helpers.ts";
 
 type Marketplace = { name: string; plugins: Record<string, unknown>[] };
 
@@ -40,7 +40,7 @@ test("REPO-002: categories, files and symlinks in skills/", () => {
   writeFile(root, "skills/engineering/reviewing-patches/SKILL.md", frontmatterFor("reviewing-patches"));
   writeFile(root, "skills/notes.md", "x");
   mkdirSync(join(root, "elsewhere"));
-  symlinkSync(join(root, "elsewhere"), join(root, "skills", "linked"));
+  linkDirectory(join(root, "elsewhere"), join(root, "skills", "linked"));
   const findings = check(root).filter((f) => f.rule === "REPO-002");
   assert.equal(findings.length, 3);
 });
