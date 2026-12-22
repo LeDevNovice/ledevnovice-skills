@@ -1,9 +1,11 @@
 {
   "recorded": {
-    "date": "2026-12-21",
-    "skill_version": "0.1.0",
+    "date": "2026-12-22",
+    "skill_version": "0.1.2",
     "model": "claude-opus-5-5",
-    "agent": "claude-code-subagents",
+    "agent": "claude-code",
+    "agent_version": "2.1.353",
+    "effort": "default",
     "runs_per_eval": 1,
     "eval_count": 10,
     "baseline": "without_skill"
@@ -11,18 +13,26 @@
   "run_summary": {
     "with_skill": {
       "pass_rate": {
-        "mean": 0.98,
-        "stddev": 0.06
+        "mean": 0.9,
+        "stddev": 0.1612
+      },
+      "precision": 0.8983,
+      "tokens": {
+        "mean": 261694
       }
     },
     "baseline": {
       "pass_rate": {
-        "mean": 0.855,
-        "stddev": 0.1823
+        "mean": 0.8872,
+        "stddev": 0.1337
+      },
+      "precision": 0.8034,
+      "tokens": {
+        "mean": 101910
       }
     },
     "delta": {
-      "pass_rate": 0.125
+      "pass_rate": 0.0128
     }
   }
 }
