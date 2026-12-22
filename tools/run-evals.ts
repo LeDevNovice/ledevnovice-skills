@@ -17,11 +17,11 @@
  * run (that run is discarded). Exit codes: 0 done, 3 paused (run it again later),
  * 1 failure, 2 usage error.
  */
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
-  CONFIGS, buildReport, caseDirOf, controlVerdict, repoPathOf, setupProblem, gradeArgs, gradePrompt, installSkill, parseGrade, planRuns, prepareCase,
+  CONFIGS, buildReport, caseDirOf, completeClone, controlVerdict, repoPathOf, setupProblem, gradeArgs, gradePrompt, installSkill, parseGrade, planRuns, prepareCase,
   readSavedRuns, reportMarkdown, reviewArgs, reviewPrompt, runClaude, runFile, saveJson, savedModel, scoreGrade, shuffle, toSavedRun,
   type Config, type EvalCase, type Measured, type Quality, type ReviewSetup, type StreamSummary,
 } from "./lib/eval-runner.ts";
@@ -152,6 +152,29 @@ function budgetLeft(): boolean {
   return false;
 }
 
+const completed = new Set<string>();
+
+/** Makes sure every file of the case is on this machine, once per command. */
+function completeCase(ws: string, e: EvalCase): void {
+  const repo = repoPathOf(e.prompt);
+  if (!repo || completed.has(repo)) return;
+  completed.add(repo);
+  try {
+    const n = completeClone(join(ws, repo));
+    if (n > 0) console.log(`  eval ${e.id}: downloaded ${n} missing files`);
+  } catch (err) {
+    fail((err as Error).message, 1);
+  }
+}
+
+/** The raw events of a call: whatever the runner misreads can be recovered without paying again. */
+function keepStream(name: string, lines: string[]): void {
+  mkdirSync(join(iterationDir, "streams"), { recursive: true });
+  writeFileSync(join(iterationDir, "streams", `${name}-${Date.now()}.jsonl`), `${lines.join("\n")}\n`);
+}
+
+const clock = (): string => new Date().toTimeString().slice(0, 5);
+
 async function review(): Promise<boolean> {
   const ws = needWorkspace();
   const todo = planRuns(selected, runs, undefined, configs).filter((item) => !existsSync(runFile(iterationDir, item)));
@@ -160,6 +183,8 @@ async function review(): Promise<boolean> {
   for (const item of todo) {
     if (!budgetLeft()) return false;
     const e = evals.find((x) => x.id === item.evalId)!;
+    completeCase(ws, e);
+    console.log(`… ${clock()} eval ${item.evalId} ${item.config} #${item.run} started (up to ${values["timeout-min"]} min)`);
     const run = prepareCase(ws, caseDirOf(e.prompt));
     try {
       const skillHome = item.config === "with_skill" ? installSkill(run.root, setup) : "";
@@ -169,6 +194,7 @@ async function review(): Promise<boolean> {
         command: values.claude, leadingArgs: values["claude-arg"], args: reviewArgs(item.config, setup, skillHome),
         prompt: reviewPrompt(e, item.config, join(run.root, "cases"), setup), cwd: join(run.root, "cases", repoPathOf(e.prompt) ?? ""), timeoutMs,
       });
+      keepStream(`${item.evalId}-${item.config}-${item.run}`, s.lines);
       exitOnLimit(s);
       const problem = setupProblem(s);
       if (problem) {
@@ -214,6 +240,8 @@ async function grade(): Promise<boolean> {
     // Graded already, unless runs were added since.
     if (existsSync(gradePath) && Object.keys((JSON.parse(readFileSync(gradePath, "utf8")) as { mapping: object }).mapping).length >= saved.length) continue;
     if (!budgetLeft()) return false;
+    completeCase(ws, e);
+    console.log(`… ${clock()} eval ${e.id} grading started`);
     const order = shuffle(saved, e.id * 1000 + Number(values.iteration));
     const labelled = order.map((r, i) => ({ label: `R${i + 1}`, reply: r.reply }));
     const mapping = Object.fromEntries(order.map((r, i) => [`R${i + 1}`, { config: r.config, run: r.run, skill_used: r.skill_used }]));
@@ -224,6 +252,7 @@ async function grade(): Promise<boolean> {
         command: values.claude, leadingArgs: values["claude-arg"], args: gradeArgs(iterationModel ?? model),
         prompt: gradePrompt(e, join(run.root, "cases"), labelled), cwd: join(run.root, "cases", repoPathOf(e.prompt) ?? ""), timeoutMs,
       });
+      keepStream(`${e.id}-grade`, s.lines);
       exitOnLimit(s);
       const problem = setupProblem(s);
       if (problem) fail(`eval ${e.id} grader: ${problem}. Nothing saved.`, 1);

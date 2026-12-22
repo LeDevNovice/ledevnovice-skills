@@ -7,7 +7,7 @@
  * A blind grader (one `claude -p` per case) then scores every reply against the
  * case's expected output and assertions (ADR-0004).
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -102,6 +102,7 @@ function utilizationOf(value: unknown): number | undefined {
 
 export function summarizeEvalStream(lines: string[]): StreamSummary {
   const summary: StreamSummary = { text: "", isError: false, limitHit: false, loadedSkills: [], invokedSkills: [], denials: [] };
+  const replies: string[] = [];
   for (const line of lines) {
     let event: Record<string, any>;
     try {
@@ -132,11 +133,15 @@ export function summarizeEvalStream(lines: string[]): StreamSummary {
         if (block["name"] === "Read" && read?.[1]) summary.invokedSkills.push(read[1]);
       }
     } else if (event["type"] === "result") {
-      summary.text = typeof event["result"] === "string" ? event["result"] : "";
+      // A background command that ends after the reply wakes the agent up, which adds
+      // a second result ("the review stands"). The user sees both, so both count.
+      const text = typeof event["result"] === "string" ? event["result"].trim() : "";
+      if (text) replies.push(text);
+      summary.text = event["is_error"] === true ? text : replies.join("\n\n");
       summary.structured = event["structured_output"];
       summary.isError = event["is_error"] === true;
       summary.costUsd = typeof event["total_cost_usd"] === "number" ? event["total_cost_usd"] : undefined;
-      summary.turns = typeof event["num_turns"] === "number" ? event["num_turns"] : undefined;
+      if (typeof event["num_turns"] === "number") summary.turns = (summary.turns ?? 0) + event["num_turns"];
       for (const d of (Array.isArray(event["permission_denials"]) ? event["permission_denials"] : []) as Record<string, any>[]) {
         const input = d["tool_input"] ?? {};
         summary.denials.push({ tool: String(d["tool_name"] ?? "?"), input: String(input["command"] ?? input["file_path"] ?? input["path"] ?? input["pattern"] ?? "").slice(0, 160) });
@@ -165,12 +170,13 @@ export interface ClaudeCall {
   timeoutMs: number;
 }
 
-export function runClaude(call: ClaudeCall): Promise<StreamSummary & { exitCode: number | null; stderr: string }> {
+export function runClaude(call: ClaudeCall): Promise<StreamSummary & { exitCode: number | null; stderr: string; lines: string[] }> {
   return new Promise((resolvePromise, reject) => {
     const child = spawn(call.command, [...(call.leadingArgs ?? []), ...call.args], {
       cwd: call.cwd,
       // No auto memory and no CLAUDE.md: runs must not read or write the user's memory.
-      env: { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1", CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" },
+      // No background command: a run ends with its reply.
+      env: { ...process.env, CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1", CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1", CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1" },
       stdio: ["pipe", "pipe", "pipe"],
     });
     const lines: string[] = [];
@@ -194,7 +200,7 @@ export function runClaude(call: ClaudeCall): Promise<StreamSummary & { exitCode:
     child.on("close", (code) => {
       clearTimeout(timer);
       if (buffer) lines.push(buffer);
-      resolvePromise({ ...summarizeEvalStream(lines), exitCode: code, stderr });
+      resolvePromise({ ...summarizeEvalStream(lines), exitCode: code, stderr, lines });
     });
     child.stdin.on("error", () => undefined);
     child.stdin.end(call.prompt);
@@ -220,6 +226,27 @@ export function setupProblem(s: StreamSummary): string | undefined {
   // command was blocked and still be a full review.
   if (/"don't ask" mode|\b(denied|refused|blocked) (every|all)\b/i.test(s.text)) return "the reply says its tools were refused";
   return undefined;
+}
+
+/**
+ * Downloads, in one request, the files that a partial clone left on the server.
+ * Otherwise git fetches them one by one, and one search over the repository takes
+ * many minutes in every throwaway copy. Returns how many files were missing.
+ */
+export function completeClone(repo: string): number {
+  const git = (args: string[], input?: string) => spawnSync("git", ["-C", repo, ...args], { encoding: "utf8", maxBuffer: 1 << 28, ...(input === undefined ? {} : { input }) });
+  const missing = (): string[] => {
+    const r = git(["rev-list", "--objects", "--missing=print", "HEAD", "HEAD~1"]);
+    return r.status === 0 ? r.stdout.split("\n").filter((l) => l.startsWith("?")).map((l) => l.slice(1).trim()) : [];
+  };
+  const ids = missing();
+  if (ids.length === 0) return 0;
+  const remote = /^remote\.(.+)\.promisor true$/m.exec(git(["config", "--local", "--get-regexp", "^remote\\..*\\.promisor$"]).stdout)?.[1];
+  if (!remote) throw new Error(`${repo}: ${ids.length} files are missing and no remote can provide them; rebuild the workspace`);
+  const r = git(["-c", "gc.auto=0", "-c", "fetch.negotiationAlgorithm=noop", "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--filter=blob:none", "--stdin", remote], `${ids.join("\n")}\n`);
+  const left = missing().length;
+  if (r.status !== 0 || left > 0) throw new Error(`${repo}: ${left} files could not be downloaded: ${r.stderr.trim().slice(0, 300)}`);
+  return ids.length;
 }
 
 /** A throwaway copy of the case, so no run sees another run's scratch files. */

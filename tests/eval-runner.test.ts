@@ -3,9 +3,9 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildReport, caseDirOf, controlVerdict, planRuns, repoPathOf, scoreGrade, setupProblem, shuffle, summarizeEvalStream } from "../tools/lib/eval-runner.ts";
+import { buildReport, caseDirOf, completeClone, controlVerdict, planRuns, repoPathOf, scoreGrade, setupProblem, shuffle, summarizeEvalStream } from "../tools/lib/eval-runner.ts";
 import { toCommitted } from "../tools/record-benchmark.ts";
-import { addSkill, makeRepo, node, writeJson } from "./helpers.ts";
+import { addSkill, git, makeRepo, node, writeJson } from "./helpers.ts";
 
 const EVALS = {
   skill_name: "reviewing-things",
@@ -303,4 +303,38 @@ test("benchmark:record refuses a partial benchmark and a model that contradicts 
   const record = (...extra: string[]) => node(["tools/record-benchmark.ts", "reviewing-things", join(iteration(s.root), "benchmark.json"), "--root", s.root, ...extra]);
   assert.match(record().stderr, /only 1 of 3 evals/);
   assert.match(record("--model", "other").stderr, /contradicts the runs/);
+});
+
+test("evals: a message sent after the review does not replace it", () => {
+  const result = (text: string, turns: number) => JSON.stringify({ type: "result", is_error: false, result: text, num_turns: turns, total_cost_usd: turns });
+  const s = summarizeEvalStream([result("**Verdict: Changes requested**", 9), result("A background search stopped. The review stands.", 1)]);
+  assert.equal(s.text, "**Verdict: Changes requested**\n\nA background search stopped. The review stands.");
+  assert.equal(s.turns, 10);
+  assert.equal(s.costUsd, 1, "the cost is already cumulative");
+});
+
+test("evals: the files missing from a partial clone are downloaded in one go", () => {
+  const origin = mkdtempSync(join(tmpdir(), "eval-origin-"));
+  git(origin, ["init", "-q"]);
+  git(origin, ["config", "uploadpack.allowFilter", "true"]);
+  git(origin, ["config", "uploadpack.allowAnySHA1InWant", "true"]);
+  const commit = (n: number): void => {
+    mkdirSync(join(origin, `dir${n}`));
+    writeFileSync(join(origin, `dir${n}`, "file.txt"), `content ${n}`);
+    git(origin, ["add", "."]);
+    git(origin, ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", `c${n}`]);
+  };
+  commit(1);
+  commit(2);
+  const clone = join(mkdtempSync(join(tmpdir(), "eval-clone-")), "repo");
+  git(origin, ["clone", "-q", "--no-checkout", "--filter=blob:none", `file://${origin.startsWith("/") ? "" : "/"}${origin.replaceAll("\\", "/")}`, clone]);
+  assert.equal(completeClone(clone), 2);
+  assert.equal(completeClone(clone), 0);
+  assert.equal(completeClone(join(clone, "..")), 0, "not a repository: nothing to do");
+});
+
+test("evals CLI: the raw events of every call are kept", () => {
+  const s = setup();
+  assert.equal(evals(s, ["--only", "1"]).status, 0);
+  assert.equal(readdirSync(join(iteration(s.root), "streams")).length, 3);
 });

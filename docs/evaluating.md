@@ -79,6 +79,10 @@ limits, like any other Claude use. The runner is built to be split:
   to one measurement. The number of runs may differ: every case weighs the same.
 - `--model opus` is resolved by the first run. Later batches ask for that exact
   model, even if the alias has moved, and any other model is refused.
+- Background commands are off, so a run ends with its review. The raw events of
+  every call are kept in `streams/`.
+- Files that a partial clone left on the server are downloaded before the first run
+  of a case.
 
 One run per case is the default. To be more certain, add cases rather than runs
 (ADR-0010).
