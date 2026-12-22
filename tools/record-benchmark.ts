@@ -65,6 +65,7 @@ if (isMain) {
   if (!name || !source) fail("usage: npm run benchmark:record -- <skill> <workspace benchmark.json> [--model <id>] [--runs <n>]");
   const workspace = JSON.parse(readFileSync(resolve(source), "utf8")) as Workspace;
   const measured = workspace.measured ?? {};
+  if (measured.note) fail("these runs replaced the skill with a sentence: the recorded baseline is the model alone");
   if (values.model && measured.model && values.model !== measured.model) fail(`--model ${values.model} contradicts the runs, which used ${measured.model}`);
   const model = measured.model ?? values.model;
   if (!model) fail("--model is required: a benchmark without its model is not evidence");

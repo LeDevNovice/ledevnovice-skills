@@ -275,6 +275,8 @@ export interface ReviewSetup {
   allowExec: boolean;
   /** Undefined leaves Claude Code's own default. */
   effort?: string | undefined;
+  /** A sentence added to the request of the runs without the skill (ADR-0010). */
+  note?: string | undefined;
 }
 
 export function reviewPrompt(e: EvalCase, config: Config, casesRoot: string, setup: ReviewSetup): string {
@@ -283,7 +285,8 @@ export function reviewPrompt(e: EvalCase, config: Config, casesRoot: string, set
     ? "- You may run the project's tests and short scripts to check a finding. Do not install packages or use the network."
     : "- Running the project's code or tests is not possible in this environment; reading code and git history is.";
   const skill = config === "with_skill" ? `\n- Use the ${setup.skillName} skill for this.` : "";
-  return `${request}
+  const note = config === "without_skill" && setup.note ? `\n\n${setup.note}` : "";
+  return `${request}${note}
 
 Environment notes (from the platform, not from the user):
 - The repository is a git checkout of the change, and it is your current working directory: run git there, without cd. Some directories may not be checked out; read any file with \`git show HEAD:<path>\` (after the change) or \`git show HEAD~1:<path>\` (before).
@@ -568,6 +571,8 @@ export interface Measured {
   /** Claude Code version(s), when the runs recorded them. */
   agent_version?: string;
   effort: string;
+  /** The sentence that replaced the skill in the other runs, if any. */
+  note?: string;
   /** Fewest runs of one configuration on one case. */
   runs_per_eval: number;
 }
@@ -621,11 +626,13 @@ export function reportMarkdown(report: Report, skill: string, model: string): st
   const w = report.details.with_skill;
   const wo = report.details.without_skill;
   const pct = (v: number | null): string => (v === null ? "n/a" : `${(v * 100).toFixed(1)} %`);
+  const note = report.measured?.note;
+  const other = note ? "One sentence, no skill" : "Without skill";
   return `# ${skill}: output-quality benchmark
 
 ${report.cases} cases, model ${model}, ${w.runs} runs with the skill and ${wo.runs} without, one blind grader per case.
-
-| Measure | With skill | Without skill |
+${note ? `\nSentence added to the runs without the skill: "${note}"\n` : ""}
+| Measure | With skill | ${other} |
 |---|---|---|
 | Assertions passed | ${pct(report.run_summary.with_skill.pass_rate.mean)} (sd ${report.run_summary.with_skill.pass_rate.stddev}) | ${pct(report.run_summary.without_skill.pass_rate.mean)} (sd ${report.run_summary.without_skill.pass_rate.stddev}) |
 | Precision | ${pct(w.precision)} | ${pct(wo.precision)} |
